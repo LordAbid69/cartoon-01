@@ -214,7 +214,23 @@ jobs:
       - name: Write universal runner
         shell: bash
         run: |
-          mkdir -p .rv
+          mkdir -p .rv/pyshim
+
+          # Compatibility patch: newer PyAV (av) no longer accepts metadata_errors/metadata_encoding,
+          # but faster-whisper still passes it. Drop those kwargs so any av version works.
+          cat > .rv/pyshim/sitecustomize.py <<'EOF'
+          try:
+              import av
+              _orig_open = av.open
+              def _open(*a, **k):
+                  k.pop("metadata_errors", None)
+                  k.pop("metadata_encoding", None)
+                  return _orig_open(*a, **k)
+              av.open = _open
+          except Exception:
+              pass
+          EOF
+
           cat > .rv/ci_prep.py <<'PYEOF'
           #!/usr/bin/env python3
           """Universal runner: patches Windows paths, installs missing dependencies (from docstring,
@@ -353,10 +369,7 @@ jobs:
 
 
           # Known version-conflict signatures -> ordered alternatives to try (first one not yet tried wins)
-          KNOWN_FIXES = [
-              (r"unexpected keyword argument 'metadata_errors'|av\.container\.core\.open",
-               [["av<15"], ["av>=15"]]),
-          ]
+          KNOWN_FIXES = []  # version conflicts are handled by .rv/pyshim/sitecustomize.py instead
 
 
           def parse_missing(log):
@@ -432,6 +445,7 @@ jobs:
           export REAL_NODE="$(command -v node)"
           export REAL_FFMPEG="$(command -v ffmpeg)"
           export IMAGEIO_FFMPEG_EXE="$PWD/shim/ffmpeg"
+          export PYTHONPATH="$PWD/.rv/pyshim${PYTHONPATH:+:$PYTHONPATH}"
           PATH="$PWD/shim:$PATH" python -u .rv/ci_prep.py
           exit 0
 
