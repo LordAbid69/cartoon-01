@@ -352,8 +352,21 @@ jobs:
               return True
 
 
+          # Known version-conflict signatures -> ordered alternatives to try (first one not yet tried wins)
+          KNOWN_FIXES = [
+              (r"unexpected keyword argument 'metadata_errors'|av\.container\.core\.open",
+               [["av<15"], ["av>=15"]]),
+          ]
+
+
           def parse_missing(log):
               py, js = [], []
+              for pat, alts in KNOWN_FIXES:
+                  if re.search(pat, log):
+                      for alt in alts:
+                          if not all(a.lower() in tried for a in alt):
+                              py += alt
+                              break
               for m in re.findall(r"No module named ['\"]([\w.]+)['\"]", log):
                   top = m.split(".")[0]
                   py.append(MAP.get(top, top))
