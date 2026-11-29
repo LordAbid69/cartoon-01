@@ -1,10 +1,18 @@
-name: Render video
+name: Render video (universal)
+
+# Drop this file in .github/workflows/. Upload your generator script (and audio/assets) to the repo root.
+# Works with: Python / Node / TypeScript / shell scripts that BUILD a Remotion project,
+# or a ready-made Remotion project already stored in the repo (script = "none").
 
 on:
   workflow_dispatch:
     inputs:
       script:
-        description: "Script file name (empty = auto-detect the file that uses Remotion)"
+        description: "Script file name (empty = auto-detect the root file that uses Remotion, 'none' = use a Remotion project already in the repo)"
+        required: false
+        default: ""
+      script_args:
+        description: "Extra arguments passed to the script"
         required: false
         default: ""
       max_shards:
@@ -15,19 +23,41 @@ on:
         description: "Seconds per render chunk"
         required: false
         default: "2"
+      crf:
+        description: "x264 quality (lower = better, 14-23)"
+        required: false
+        default: "18"
+      whisper_model:
+        description: "Whisper model for scripts that transcribe (tiny/base/small/medium/large-v3)"
+        required: false
+        default: "small"
+      pip_packages:
+        description: "Extra pip packages to install first (space separated)"
+        required: false
+        default: ""
+      apt_packages:
+        description: "Extra apt packages to install first (space separated)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
 
 jobs:
+  # ---------------------------------------------------------------------------
+  # 1) PREP: run the user's script (render is shimmed out), collect Remotion project
+  # ---------------------------------------------------------------------------
   prep:
     runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     outputs:
       shards: ${{ steps.plan.outputs.shards }}
     env:
       CND_DIR: ${{ github.workspace }}/cnd
       PYTHONUNBUFFERED: "1"
+      PYTHONUTF8: "1"
+      WHISPER_MODEL: ${{ inputs.whisper_model }}
+      CI_RENDER_PREP: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -39,75 +69,90 @@ jobs:
         with:
           node-version: "20"
 
+      - name: Cache Whisper / HuggingFace models
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-${{ inputs.whisper_model }}-v1
+
       - name: System dependencies
+        env:
+          APT_EXTRA: ${{ inputs.apt_packages }}
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg libnss3 libdbus-1-3 libatk1.0-0 libgbm-dev \
             libasound2 libxrandr2 libxkbcommon-dev libxfixes3 libxcomposite1 \
             libxdamage1 libatk-bridge2.0-0 libpango-1.0-0 libcairo2 libcups2 rsync
+          if [ -n "$APT_EXTRA" ]; then sudo apt-get install -y $APT_EXTRA || true; fi
 
-      - name: Python dependencies
+      - name: Python base dependencies
+        env:
+          PIP_EXTRA: ${{ inputs.pip_packages }}
         run: |
+          python -m pip install --upgrade pip
           pip install numpy rich
           if [ -f requirements.txt ]; then pip install -r requirements.txt || true; fi
+          if [ -n "$PIP_EXTRA" ]; then pip install $PIP_EXTRA || true; fi
 
-      - name: Locate script and assets
+      - name: Locate script and stage assets
         shell: bash
         env:
           SCRIPT_IN: ${{ inputs.script }}
         run: |
           set +e
-          echo "Repo root files:"; git ls-files | grep -v /
+          echo "Tracked root files:"; git ls-files | grep -v /
           S=""
-          # accept "cartoon.py", "python cartoon.py", "python3 ./cartoon.py --x" ...
-          for tok in $SCRIPT_IN; do
-            tok="${tok#./}"
-            if [ -f "$tok" ]; then S="$tok"; break; fi
-          done
+          if [ "$SCRIPT_IN" != "none" ]; then
+            # accept "cartoon.py", "python cartoon.py", "python3 ./cartoon.py --x", or a path with spaces
+            T="${SCRIPT_IN#./}"
+            if [ -n "$T" ] && [ -f "$T" ]; then S="$T"; fi
+            if [ -z "$S" ]; then
+              for tok in $SCRIPT_IN; do
+                tok="${tok#./}"
+                if [ -f "$tok" ]; then S="$tok"; break; fi
+              done
+            fi
+            if [ -z "$S" ] && [ -z "$SCRIPT_IN" ]; then
+              S="$(git ls-files | grep -v / | grep -i -E '\.(py|js|mjs|cjs|ts|sh)$' | while IFS= read -r f; do grep -Iq -i remotion "$f" && echo "$f"; done | sed -n '1p')"
+            fi
+            if [ -z "$S" ] && [ -n "$SCRIPT_IN" ]; then
+              echo "::error::Script '$SCRIPT_IN' was not found in the repo."
+              exit 1
+            fi
+          fi
           if [ -z "$S" ]; then
-            S="$(git ls-files | grep -v / | grep -i -E '\.(py|js|mjs|cjs|ts)$' | while IFS= read -r f; do grep -Iq -i remotion "$f" && echo "$f"; done | sed -n '1p')"
+            PJ="$(find . -type f -name package.json -not -path '*/node_modules/*' -not -path './.git/*' | while IFS= read -r f; do grep -q '"remotion"' "$f" && echo "$f"; done | sed -n '1p')"
+            if [ -n "$PJ" ]; then
+              echo "No generator script - using the Remotion project already in $(dirname "$PJ")"
+              echo "SCRIPT=" >> "$GITHUB_ENV"
+            else
+              echo "::error::No script found. Upload your script to the repo root, or type its exact name when running the workflow."
+              exit 1
+            fi
+          else
+            echo "Using script: $S"
+            echo "SCRIPT=$S" >> "$GITHUB_ENV"
           fi
-          if [ -z "$S" ] || [ ! -f "$S" ]; then
-            echo "::error::No script found. Upload your script to the repo root (or type its exact name when running the workflow)."
-            exit 1
-          fi
-          echo "Using script: $S"
-          echo "SCRIPT=$S" >> "$GITHUB_ENV"
+
           mkdir -p cnd
-          # copy every root asset next to where the script expects its output dir
-          git ls-files | grep -v / | grep -i -E '\.(mp3|wav|m4a|aac|ogg|flac|mp4|mov|png|jpg|jpeg|gif|webp|svg|ttf|otf|woff2?|json|csv|txt)$' | while IFS= read -r f; do
-            cp "$f" cnd/
-            case "$f" in
-              *.mp3|*.wav|*.m4a|*.aac|*.ogg|*.flac)
-                echo "Audio: $f | $(ls -l "$f" | awk '{print $5}') bytes | $(ffprobe -v error -show_entries format=duration -of csv=p=0 "$f") s";;
-            esac
+          ASSET_RE='\.(mp3|wav|m4a|aac|ogg|flac|mp4|mov|png|jpg|jpeg|gif|webp|svg|ttf|otf|woff2?|json|csv|txt|srt|vtt)$'
+          SKIP_RE='(^|/)(package(-lock)?|tsconfig)\.json$'
+          # root assets first, then assets from sub-folders (never overwrite)
+          git ls-files | grep -v / | grep -i -E "$ASSET_RE" | grep -v -E "$SKIP_RE" | while IFS= read -r f; do cp -n "$f" cnd/; done
+          git ls-files | grep / | grep -v -E '^(\.github|node_modules|cnd)/' | grep -i -E "$ASSET_RE" | grep -v -E "$SKIP_RE" | while IFS= read -r f; do cp -n "$f" cnd/; done
+          for f in cnd/*.mp3 cnd/*.wav cnd/*.m4a cnd/*.aac cnd/*.ogg cnd/*.flac; do
+            [ -f "$f" ] && echo "Audio: $f | $(ls -l "$f" | awk '{print $5}') bytes | $(ffprobe -v error -show_entries format=duration -of csv=p=0 "$f") s"
           done
+          echo "cnd/ contents:"; ls -la cnd
           exit 0
 
-      - name: Run script (builds the Remotion project, rendering is skipped)
+      - name: Create shims (skip heavy render, repair ffmpeg)
         shell: bash
         run: |
           set +e
-          python3 - <<'EOF'
-          import os, re
-          s = open(os.environ["SCRIPT"], encoding="utf-8", errors="replace").read()
-          target = os.environ["CND_DIR"]
-          pat = re.compile(r"""[rRuUbBfF]*(["'])[A-Za-z]:[\\/][^"'\r\n]*\1""")
-          def rep(m):
-              lit = m.group(0)
-              q = m.group(1)
-              inner = lit[lit.index(q) + 1 : -1]
-              last = re.split(r"[\\/]", inner)[-1]
-              if re.search(r"\.[A-Za-z0-9]{2,5}$", last):
-                  return "r" + q + target + "/" + last + q
-              return "r" + q + target + q
-          out, n = pat.subn(rep, s)
-          open("patched_script.py", "w", encoding="utf-8").write(out)
-          print("Windows paths replaced:", n)
-          EOF
-          mkdir -p shim
+          mkdir -p shim .rv
 
-          # ---- npx shim: skip remotion render
+          # ---- npx shim: skip "remotion render"
           cat > shim/npx <<'EOF'
           #!/bin/bash
           HAS_R=0; HAS_REM=0; OUTF=""
@@ -124,12 +169,15 @@ jobs:
           exec "$REAL_NPX" "$@"
           EOF
 
-          # ---- node shim: skip render scripts
+          # ---- node shim: skip render scripts that live outside node_modules
           cat > shim/node <<'EOF'
           #!/bin/bash
-          case "$1" in
+          f="$1"
+          case "$f" in *node_modules*) exec "$REAL_NODE" "$@";; esac
+          b="$(basename "$f" 2>/dev/null)"
+          case "$b" in
             *render*.mjs|*render*.cjs|*render*.js)
-              echo "[shim] node render skipped ($1)"
+              echo "[shim] node render skipped ($f)"
               echo "ALLDONE"
               exit 0
               ;;
@@ -162,65 +210,268 @@ jobs:
           EOF
 
           chmod +x shim/npx shim/node shim/ffmpeg
+
+      - name: Write universal runner
+        shell: bash
+        run: |
+          mkdir -p .rv
+          cat > .rv/ci_prep.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """Universal runner: patches Windows paths, installs missing dependencies (from docstring,
+          imports and error messages), runs the script and retries until it stops failing on imports."""
+          import os, re, sys, ast, shlex, pathlib, subprocess, importlib.util
+
+          ROOT = pathlib.Path.cwd()
+          CND = os.environ["CND_DIR"].replace("\\", "/")
+          SCRIPT = os.environ.get("SCRIPT", "").strip()
+          ARGS = shlex.split(os.environ.get("SCRIPT_ARGS", ""))
+          MAX_TRIES = 6
+
+          if not SCRIPT:
+              print("[ci] No generator script (existing Remotion project mode) - nothing to run.")
+              open("prep.log", "w").write("existing project mode\n")
+              sys.exit(0)
+
+          spath = pathlib.Path(SCRIPT)
+          src = spath.read_text(encoding="utf-8", errors="replace")
+          ext = spath.suffix.lower()
+
+          # ---------------- Windows path patching ----------------
+          PAT = re.compile(r"""[rRuUbBfF]{0,2}(["'])[A-Za-z]:[\\/][^"'\r\n]*\1""")
+
+
+          def rep(m):
+              lit, q = m.group(0), m.group(1)
+              inner = lit[lit.index(q) + 1:-1]
+              parts = [p for p in re.split(r"[\\/]+", inner) if p]
+              last = parts[-1] if parts else ""
+              if len(parts) > 1 and re.search(r"\.[A-Za-z0-9]{2,5}$", last):
+                  return q + CND + "/" + last + q
+              return q + CND + q
+
+
+          patched, n = PAT.subn(rep, src)
+          print("[ci] Windows paths replaced:", n)
+          ppath = spath.parent / ("_patched_" + spath.name)
+          ppath.write_text(patched, encoding="utf-8")
+
+          # ---------------- command ----------------
+          flags = []
+          if '"--prep-only"' in src or "'--prep-only'" in src:
+              flags = ["--prep-only"]
+          elif '"--prep"' in src or "'--prep'" in src:
+              flags = ["--prep"]
+          if ext == ".py":
+              cmd = [sys.executable, "-u", str(ppath)]
+          elif ext in (".js", ".cjs", ".mjs"):
+              cmd = ["node", str(ppath)]
+          elif ext == ".ts":
+              cmd = ["npx", "-y", "tsx", str(ppath)]
+          elif ext == ".sh":
+              cmd = ["bash", str(ppath)]
+          else:
+              cmd = [str(ppath)]
+          cmd += flags + ARGS
+
+          # ---------------- dependency detection ----------------
+          MAP = {"cv2": "opencv-python-headless", "PIL": "pillow", "yaml": "pyyaml", "sklearn": "scikit-learn",
+                 "skimage": "scikit-image", "bs4": "beautifulsoup4", "dotenv": "python-dotenv",
+                 "whisper": "openai-whisper", "dateutil": "python-dateutil", "docx": "python-docx",
+                 "pptx": "python-pptx", "fitz": "pymupdf", "jwt": "pyjwt", "attr": "attrs",
+                 "Crypto": "pycryptodome", "serial": "pyserial", "git": "gitpython", "magic": "python-magic",
+                 "OpenSSL": "pyopenssl", "usb": "pyusb", "zmq": "pyzmq", "imageio_ffmpeg": "imageio-ffmpeg",
+                 "faster_whisper": "faster-whisper", "edge_tts": "edge-tts"}
+          WIN_ONLY = {"msvcrt", "winreg", "winsound", "_winapi", "win32api", "win32con", "win32com", "win32gui",
+                      "pythoncom", "pywintypes", "wmi", "comtypes"}
+          HEAVY = {"torch", "torchvision", "torchaudio", "tensorflow", "jax", "paddle", "mxnet"}
+          PKG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]*(\[[A-Za-z0-9_,\-]+\])?((==|>=|<=|~=|<|>)[A-Za-z0-9_.*]+)?")
+
+
+          def pip_lines(text):
+              out = []
+              for m in re.finditer(r"pip3?\s+install\s+([^\n\r\"'`\\]+)", text):
+                  for tok in m.group(1).split():
+                      if not tok.startswith("-") and PKG_RE.fullmatch(tok):
+                          out.append(tok)
+              return out
+
+
+          def py_imports(text):
+              try:
+                  tree = ast.parse(text)
+              except SyntaxError:
+                  return set()
+              out = set()
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Import):
+                      out |= {a.name.split(".")[0] for a in node.names}
+                  elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                      out.add(node.module.split(".")[0])
+              return out
+
+
+          def missing_mods(mods):
+              local = {p.stem for p in ROOT.glob("*.py")} | {p.name for p in ROOT.iterdir() if p.is_dir()}
+              res = []
+              for m in sorted(mods):
+                  if m in sys.stdlib_module_names or m in local or m in WIN_ONLY or m in HEAVY:
+                      continue
+                  try:
+                      if importlib.util.find_spec(m) is not None:
+                          continue
+                  except Exception:
+                      pass
+                  res.append(MAP.get(m, m))
+              return res
+
+
+          tried = set()
+
+
+          def pip(pkgs):
+              pkgs = [p for p in dict.fromkeys(pkgs) if p.lower() not in tried]
+              if not pkgs:
+                  return False
+              print("[ci] pip install", " ".join(pkgs), flush=True)
+              base = [sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check"]
+              r = subprocess.run(base + pkgs)
+              if r.returncode != 0 and len(pkgs) > 1:
+                  for p in pkgs:
+                      subprocess.run(base + [p])
+              tried.update(p.lower() for p in pkgs)
+              return True
+
+
+          def npm(pkgs):
+              pkgs = [p for p in dict.fromkeys(pkgs) if ("npm:" + p) not in tried]
+              if not pkgs:
+                  return False
+              print("[ci] npm install", " ".join(pkgs), flush=True)
+              subprocess.run(["npm", "install", "--no-save", "--no-audit", "--no-fund", "--loglevel=error"] + pkgs)
+              tried.update("npm:" + p for p in pkgs)
+              return True
+
+
+          def parse_missing(log):
+              py, js = [], []
+              for m in re.findall(r"No module named ['\"]([\w.]+)['\"]", log):
+                  top = m.split(".")[0]
+                  py.append(MAP.get(top, top))
+              for m in re.findall(r"Missing dependency:\s*([\w.\-]+)", log):
+                  py.append(MAP.get(m, m))
+              py += pip_lines(log)
+              for m in re.findall(r"Cannot find module '([^'./][^']*)'", log):
+                  if not m.startswith(("node:", "/")):
+                      js.append(m)
+              return py, js
+
+
+          if ext == ".py":
+              pip(pip_lines("\n".join(src.splitlines()[:40])) + missing_mods(py_imports(src)))
+
+
+          # ---------------- run with retries ----------------
+          def run_once():
+              env = dict(os.environ)
+              p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   text=True, encoding="utf-8", errors="replace", bufsize=1, env=env)
+              try:
+                  p.stdin.write("\n" * 200)
+                  p.stdin.close()
+              except Exception:
+                  pass
+              lines = []
+              for line in p.stdout:
+                  sys.stdout.write(line)
+                  sys.stdout.flush()
+                  lines.append(line)
+              return p.wait(), "".join(lines)
+
+
+          logs = []
+          for attempt in range(1, MAX_TRIES + 1):
+              print("\n[ci] ===== attempt %d/%d: %s =====" % (attempt, MAX_TRIES, " ".join(cmd)), flush=True)
+              rc, log = run_once()
+              logs.append(log)
+              py, js = parse_missing(log)
+              did = False
+              if py:
+                  did = pip(py) or did
+              if js:
+                  did = npm(js) or did
+              if did:
+                  print("[ci] installed missing packages - retrying", flush=True)
+                  continue
+              break
+
+          pathlib.Path("prep.log").write_text("".join(logs), encoding="utf-8")
+          print("\n[ci] runner finished (last exit code %s). A late error after the Remotion project was written "
+                "(e.g. joining chunks that were intentionally not rendered) is expected." % rc)
+          PYEOF
+
+      - name: Run script (builds the Remotion project, rendering is skipped)
+        shell: bash
+        env:
+          SCRIPT_ARGS: ${{ inputs.script_args }}
+        run: |
+          set +e
           export REAL_NPX="$(command -v npx)"
           export REAL_NODE="$(command -v node)"
           export REAL_FFMPEG="$(command -v ffmpeg)"
-          FLAGS=""
-          if grep -q -- '"--prep-only"' "$SCRIPT"; then FLAGS="--prep-only"
-          elif grep -q -- '"--prep"' "$SCRIPT"; then FLAGS="--prep"; fi
-          echo "Running: python3 patched_script.py $FLAGS"
-          PATH="$PWD/shim:$PATH" python3 -u patched_script.py $FLAGS 2>&1 | tee prep.log | tail -n 60
+          export IMAGEIO_FFMPEG_EXE="$PWD/shim/ffmpeg"
+          PATH="$PWD/shim:$PATH" python -u .rv/ci_prep.py
           exit 0
 
       - name: Collect generated project
         shell: bash
         run: |
           set +e
-          # 1) package.json that mentions remotion, outside node_modules/.git
-          PJ="$(find . -type f -name package.json -not -path '*/node_modules/*' -not -path './.git/*' -not -path './project/*' | while IFS= read -r f; do grep -q '"remotion"' "$f" && echo "$f"; done | awk '{print length, $0}' | sort -n | sed -n '1p' | cut -d' ' -f2-)"
+          EXC=(--exclude-dir=node_modules --exclude-dir=.git --exclude-dir=.github --exclude-dir=rv_project --exclude-dir=.rv)
           P=""
-          if [ -n "$PJ" ]; then P="$(dirname "$PJ")"; fi
-          # 2) fallback: folder holding the file that calls registerRoot(
+          # 1) the folder that owns the file calling registerRoot(
+          RR="$(grep -rlE --include='*.ts' --include='*.tsx' --include='*.js' --include='*.jsx' --include='*.mjs' 'registerRoot[[:space:]]*\(' . "${EXC[@]}" 2>/dev/null | awk '{print length, $0}' | sort -n | sed -n '1p' | cut -d' ' -f2-)"
+          if [ -n "$RR" ]; then
+            D="$(dirname "$RR")"
+            while [ ! -f "$D/package.json" ] && [ "$D" != "." ] && [ "$D" != "/" ]; do D="$(dirname "$D")"; done
+            if [ -f "$D/package.json" ]; then P="$D"; else P="$(dirname "$RR")"; fi
+          fi
+          # 2) fallback: package.json that mentions remotion
           if [ -z "$P" ]; then
-            RR="$(grep -rl --include='*.ts' --include='*.tsx' --include='*.js' --include='*.jsx' 'registerRoot(' . 2>/dev/null | grep -v node_modules | grep -v '^./.git/' | sed -n '1p')"
-            if [ -n "$RR" ]; then
-              D="$(dirname "$RR")"
-              while [ "$D" != "." ] && [ ! -f "$D/package.json" ]; do D="$(dirname "$D")"; done
-              P="$D"
-              [ "$P" = "." ] && P="$(dirname "$RR")"
-            fi
+            PJ="$(find . -type f -name package.json -not -path '*/node_modules/*' -not -path './.git/*' -not -path './rv_project/*' | while IFS= read -r f; do grep -q '"remotion"' "$f" && echo "$f"; done | awk '{print length, $0}' | sort -n | sed -n '1p' | cut -d' ' -f2-)"
+            [ -n "$PJ" ] && P="$(dirname "$PJ")"
           fi
           if [ -z "$P" ]; then
             echo "::error::The script did not generate a Remotion project. Last log lines:"
-            tail -n 60 prep.log
+            tail -n 80 prep.log 2>/dev/null
             exit 1
           fi
           echo "Project dir: $P"
-          mkdir -p project
-          rsync -a --exclude node_modules --exclude .git --exclude project --exclude chunks "$P"/ project/
+          mkdir -p rv_project
+          rsync -a --exclude node_modules --exclude .git --exclude .github --exclude rv_project --exclude .rv --exclude chunks --exclude cnd --exclude shim "$P"/ rv_project/
 
           # external audio: the script's own final mix wins, else the first audio file in cnd/
           EXT=""
-          MIX="$(find . -type f \( -name 'final_mix.wav' -o -name 'final_mix.mp3' -o -name 'mix.wav' \) -not -path '*/node_modules/*' -not -path './project/*' -not -path './.git/*' | sed -n '1p')"
+          MIX="$(find . -type f \( -name 'final_mix.wav' -o -name 'final_mix.mp3' -o -name 'mix.wav' \) -not -path '*/node_modules/*' -not -path './rv_project/*' -not -path './.git/*' | sed -n '1p')"
           if [ -n "$MIX" ]; then EXT="$MIX"; fi
           if [ -z "$EXT" ]; then
             EXT="$(ls cnd/*.mp3 cnd/*.wav cnd/*.m4a cnd/*.aac cnd/*.ogg cnd/*.flac 2>/dev/null | sed -n '1p')"
           fi
           if [ -n "$EXT" ]; then
-            cp "$EXT" "project/ext_audio.${EXT##*.}"
+            cp "$EXT" "rv_project/ext_audio.${EXT##*.}"
             echo "External audio: $EXT"
           else
-            echo "No external audio found; will render audio from the Remotion composition."
+            echo "No external audio found; audio will be rendered from the Remotion composition."
           fi
-          ls -la project
+          ls -la rv_project
 
       - name: Install dependencies, write helpers, plan chunks
         id: plan
         shell: bash
-        working-directory: project
+        working-directory: rv_project
         env:
           MAX_SHARDS: ${{ inputs.max_shards }}
           CHUNK_SECONDS: ${{ inputs.chunk_seconds }}
+          NODE_OPTIONS: --max-old-space-size=6144
         run: |
           set -e
           [ -f package.json ] || echo '{"name":"proj","version":"1.0.0","private":true}' > package.json
@@ -234,7 +485,7 @@ jobs:
           npm install --save --no-audit --no-fund --loglevel=error "@remotion/bundler@$VER" "@remotion/renderer@$VER"
 
           # entry point: file that calls registerRoot(
-          ENTRY="$(grep -rl --include='*.ts' --include='*.tsx' --include='*.js' --include='*.jsx' 'registerRoot(' . 2>/dev/null | grep -v node_modules | sed -n '1p' | sed 's|^\./||')"
+          ENTRY="$(grep -rlE --include='*.ts' --include='*.tsx' --include='*.js' --include='*.jsx' --include='*.mjs' 'registerRoot[[:space:]]*\(' . --exclude-dir=node_modules 2>/dev/null | sed -n '1p' | sed 's|^\./||')"
           if [ -z "$ENTRY" ]; then
             for f in src/index.ts src/index.tsx src/index.js src/index.jsx index.ts index.tsx index.js index.jsx; do
               [ -f "$f" ] && ENTRY="$f" && break
@@ -269,11 +520,12 @@ jobs:
           cat > shard.cjs <<'EOF'
           const fs=require('fs'),path=require('path'),os=require('os');
           const {bundle}=require('@remotion/bundler');
-          const {selectComposition,renderMedia}=require('@remotion/renderer');
+          const {selectComposition,renderMedia,ensureBrowser}=require('@remotion/renderer');
           (async()=>{
            const plan=JSON.parse(fs.readFileSync('plan.json','utf8'));
-           const SHARD=+(process.env.SHARD||0),SHARDS=+(process.env.SHARDS||1);
+           const SHARD=+(process.env.SHARD||0),SHARDS=+(process.env.SHARDS||1),CRF=+(process.env.CRF||18);
            fs.mkdirSync('chunks',{recursive:true});
+           try{await ensureBrowser();}catch(e){console.log('ensureBrowser:',e.message);}
            const opts={entryPoint:path.resolve(plan.entry)};
            if(fs.existsSync('public'))opts.publicDir=path.resolve('public');
            const serveUrl=await bundle(opts);
@@ -287,9 +539,19 @@ jobs:
             const name=path.join('chunks','part_'+String(i).padStart(4,'0')+'.mp4');
             if(fs.existsSync(name)){done++;console.log('SKIP '+name);continue;}
             const tmp=name.replace(/\.mp4$/,'.tmp.mp4');
-            let last=0;
-            await renderMedia({composition,serveUrl,codec:'h264',crf:21,pixelFormat:'yuv420p',imageFormat:'jpeg',jpegQuality:95,muted:true,frameRange:[a,b],outputLocation:tmp,concurrency:os.cpus().length,timeoutInMilliseconds:240000,
-             onProgress:({renderedFrames})=>{if(renderedFrames-last>=30){last=renderedFrames;console.log('chunk '+i+': '+renderedFrames+'/'+(b-a+1)+' frames');}}});
+            let ok=false,lastErr=null;
+            for(let attempt=1;attempt<=3&&!ok;attempt++){
+             let last=0;
+             try{
+              await renderMedia({composition,serveUrl,codec:'h264',crf:CRF,pixelFormat:'yuv420p',imageFormat:'jpeg',jpegQuality:95,muted:true,frameRange:[a,b],outputLocation:tmp,concurrency:os.cpus().length,timeoutInMilliseconds:240000,logLevel:'error',
+               onProgress:({renderedFrames})=>{if(renderedFrames-last>=30){last=renderedFrames;console.log('chunk '+i+': '+renderedFrames+'/'+(b-a+1)+' frames');}}});
+              ok=true;
+             }catch(e){
+              lastErr=e;console.log('chunk '+i+' attempt '+attempt+' failed: '+(e&&e.message?e.message:e));
+              try{fs.unlinkSync(tmp);}catch(_){}
+             }
+            }
+            if(!ok)throw lastErr;
             fs.renameSync(tmp,name);done++;
             console.log('DONE chunk '+i+' ('+done+'/'+mine+')');
            }
@@ -300,9 +562,10 @@ jobs:
           cat > audio.cjs <<'EOF'
           const fs=require('fs'),path=require('path');
           const {bundle}=require('@remotion/bundler');
-          const {selectComposition,renderMedia}=require('@remotion/renderer');
+          const {selectComposition,renderMedia,ensureBrowser}=require('@remotion/renderer');
           (async()=>{
            const plan=JSON.parse(fs.readFileSync('plan.json','utf8'));
+           try{await ensureBrowser();}catch(e){console.log('ensureBrowser:',e.message);}
            const opts={entryPoint:path.resolve(plan.entry)};
            if(fs.existsSync('public'))opts.publicDir=path.resolve('public');
            const serveUrl=await bundle(opts);
@@ -329,23 +592,36 @@ jobs:
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
-          path: project/node_modules
-          key: nm-${{ runner.os }}-${{ hashFiles('project/package.json') }}
+          path: rv_project/node_modules
+          key: nm-${{ runner.os }}-${{ hashFiles('rv_project/package.json') }}
 
       - name: Stage project (without node_modules)
         run: |
           mkdir proj_art
-          rsync -a --exclude node_modules --exclude chunks project/ proj_art/
+          rsync -a --exclude node_modules --exclude chunks rv_project/ proj_art/
           ls -la proj_art
 
       - name: Upload project
         uses: actions/upload-artifact@v4
         with:
-          name: project
+          name: rv-project
           path: proj_art
           retention-days: 3
           overwrite: true
 
+      - name: Upload prep log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: prep-log
+          path: prep.log
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
+
+  # ---------------------------------------------------------------------------
+  # 2) RENDER: parallel shards, resumable via "Re-run failed jobs"
+  # ---------------------------------------------------------------------------
   render:
     needs: prep
     runs-on: ubuntu-22.04
@@ -359,29 +635,34 @@ jobs:
         with:
           node-version: "20"
 
-      - name: System dependencies
+      - name: System dependencies and fonts
         run: |
           sudo apt-get update
           sudo apt-get install -y libnss3 libdbus-1-3 libatk1.0-0 libgbm-dev \
             libasound2 libxrandr2 libxkbcommon-dev libxfixes3 libxcomposite1 \
-            libxdamage1 libatk-bridge2.0-0 libpango-1.0-0 libcairo2 libcups2
+            libxdamage1 libatk-bridge2.0-0 libpango-1.0-0 libcairo2 libcups2 \
+            fonts-liberation fonts-noto-core fonts-noto-color-emoji
+          # Comic Sans / Arial Black etc. so cartoon text matches what you see on Windows
+          echo "ttf-mscorefonts-installer msttcorefonts/accepted-mscorefonts-eula select true" | sudo debconf-set-selections
+          sudo apt-get install -y ttf-mscorefonts-installer || echo "mscorefonts unavailable - continuing with fallback fonts"
+          sudo fc-cache -f || true
 
       - name: Download project
         uses: actions/download-artifact@v4
         with:
-          name: project
-          path: project
+          name: rv-project
+          path: rv_project
 
       - name: Restore node_modules
         id: nm
         uses: actions/cache/restore@v4
         with:
-          path: project/node_modules
-          key: nm-${{ runner.os }}-${{ hashFiles('project/package.json') }}
+          path: rv_project/node_modules
+          key: nm-${{ runner.os }}-${{ hashFiles('rv_project/package.json') }}
 
       - name: Install dependencies (cache miss)
         if: steps.nm.outputs.cache-hit != 'true'
-        working-directory: project
+        working-directory: rv_project
         run: npm install --no-audit --no-fund --loglevel=error
 
       - name: Restore chunks from an earlier attempt
@@ -389,13 +670,15 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: chunks-${{ matrix.shard }}
-          path: project/chunks
+          path: rv_project/chunks
 
       - name: Render this shard
-        working-directory: project
+        working-directory: rv_project
         env:
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ strategy.job-total }}
+          CRF: ${{ inputs.crf }}
+          NODE_OPTIONS: --max-old-space-size=6144
         run: node shard.cjs
 
       - name: Upload chunks
@@ -403,12 +686,15 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: chunks-${{ matrix.shard }}
-          path: project/chunks
+          path: rv_project/chunks
           if-no-files-found: ignore
           retention-days: 3
           compression-level: 0
           overwrite: true
 
+  # ---------------------------------------------------------------------------
+  # 3) JOIN: concat chunks + audio -> final mp4
+  # ---------------------------------------------------------------------------
   join:
     needs: [prep, render]
     runs-on: ubuntu-22.04
@@ -428,19 +714,19 @@ jobs:
       - name: Download project
         uses: actions/download-artifact@v4
         with:
-          name: project
-          path: project
+          name: rv-project
+          path: rv_project
 
       - name: Restore node_modules
         id: nm
         uses: actions/cache/restore@v4
         with:
-          path: project/node_modules
-          key: nm-${{ runner.os }}-${{ hashFiles('project/package.json') }}
+          path: rv_project/node_modules
+          key: nm-${{ runner.os }}-${{ hashFiles('rv_project/package.json') }}
 
       - name: Install dependencies (cache miss)
         if: steps.nm.outputs.cache-hit != 'true'
-        working-directory: project
+        working-directory: rv_project
         run: npm install --no-audit --no-fund --loglevel=error
 
       - name: Download all chunks
@@ -448,10 +734,10 @@ jobs:
         with:
           pattern: chunks-*
           merge-multiple: true
-          path: project/chunks
+          path: rv_project/chunks
 
       - name: Verify chunks
-        working-directory: project
+        working-directory: rv_project
         run: |
           N="$(node -p "require('./plan.json').n")"
           F="$(ls chunks/part_*.mp4 2>/dev/null | wc -l)"
@@ -462,7 +748,7 @@ jobs:
           fi
 
       - name: Prepare audio track
-        working-directory: project
+        working-directory: rv_project
         run: |
           EXT="$(ls ext_audio.* 2>/dev/null | sed -n '1p')"
           if [ -n "$EXT" ]; then
@@ -475,7 +761,7 @@ jobs:
           fi
 
       - name: Join chunks with audio
-        working-directory: project
+        working-directory: rv_project
         run: |
           for f in $(ls chunks/part_*.mp4 | sort); do echo "file '$PWD/$f'"; done > list.txt
           FPS="$(node -p "require('./plan.json').fps")"
@@ -486,19 +772,19 @@ jobs:
           ls -l video_*.mp4
 
       - name: Check final video
-        working-directory: project
+        working-directory: rv_project
         run: |
           F="$(ls video_*fps.mp4 | sed -n '1p')"
           V="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$F")"
           E="$(node -p "(require('./plan.json').total/require('./plan.json').fps).toFixed(2)")"
-          echo "Video: $V s | expected: $E s" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Video: $V s | expected: $E s | size: $(du -h "$F" | cut -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
           awk -v v="$V" -v e="$E" 'BEGIN{d=v-e; if(d<0)d=-d; if(d>0.5){print "ERROR: video length differs from the composition"; exit 1}}'
 
       - name: Upload final video (zip)
         uses: actions/upload-artifact@v4
         with:
           name: final-video
-          path: project/video_*fps.mp4
+          path: rv_project/video_*fps.mp4
           retention-days: 14
           compression-level: 0
           overwrite: true
