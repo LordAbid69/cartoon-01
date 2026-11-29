@@ -435,14 +435,10 @@ jobs:
             while [ ! -f "$D/package.json" ] && [ "$D" != "." ] && [ "$D" != "/" ]; do D="$(dirname "$D")"; done
             if [ -f "$D/package.json" ]; then P="$D"; else P="$(dirname "$RR")"; fi
           fi
-          # 2) fallback: package.json that mentions remotion
+          # A folder that only has package.json/node_modules is NOT a project: the script crashed early.
           if [ -z "$P" ]; then
-            PJ="$(find . -type f -name package.json -not -path '*/node_modules/*' -not -path './.git/*' -not -path './rv_project/*' | while IFS= read -r f; do grep -q '"remotion"' "$f" && echo "$f"; done | awk '{print length, $0}' | sort -n | sed -n '1p' | cut -d' ' -f2-)"
-            [ -n "$PJ" ] && P="$(dirname "$PJ")"
-          fi
-          if [ -z "$P" ]; then
-            echo "::error::The script did not generate a Remotion project. Last log lines:"
-            tail -n 80 prep.log 2>/dev/null
+            echo "::error::The script did not finish building a Remotion project (no registerRoot file was written). It probably crashed before the 'Writing Remotion project' stage. Last log lines:"
+            tail -n 120 prep.log 2>/dev/null
             exit 1
           fi
           echo "Project dir: $P"
@@ -485,7 +481,7 @@ jobs:
           npm install --save --no-audit --no-fund --loglevel=error "@remotion/bundler@$VER" "@remotion/renderer@$VER"
 
           # entry point: file that calls registerRoot(
-          ENTRY="$(grep -rlE --include='*.ts' --include='*.tsx' --include='*.js' --include='*.jsx' --include='*.mjs' 'registerRoot[[:space:]]*\(' . --exclude-dir=node_modules 2>/dev/null | sed -n '1p' | sed 's|^\./||')"
+          ENTRY="$( (grep -rlE --include='*.ts' --include='*.tsx' --include='*.js' --include='*.jsx' --include='*.mjs' 'registerRoot[[:space:]]*\(' . --exclude-dir=node_modules 2>/dev/null || true) | sed -n '1p' | sed 's|^\./||')"
           if [ -z "$ENTRY" ]; then
             for f in src/index.ts src/index.tsx src/index.js src/index.jsx index.ts index.tsx index.js index.jsx; do
               [ -f "$f" ] && ENTRY="$f" && break
