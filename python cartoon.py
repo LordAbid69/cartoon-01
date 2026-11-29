@@ -1,1096 +1,596 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-make_video.py  -  one-file pipeline: Elevenlabs.mp3  ->  1080x1920 @ 60fps 2D horror animation (Remotion)
-
-What it does (all automatic, resumable):
-  1. checks tools (node, npm, ffmpeg)         5. renders preview stills (fail-fast check)
-  2. analyses the voice (per-frame loudness,  6. renders the video in 10-second chunks, each saved to disk
-     pauses) and locks scene cuts to pauses      -> re-run the script and it continues where it stopped
-  3. synthesises the sound-design bed         7. joins chunks + mixes audio (voice always louder, SFX ducked
-  4. writes the Remotion project, npm install    under the voice) -> final_video.mp4
-
-Run:   python make_video.py            (put Elevenlabs.mp3 in the output folder first)
-Flags: --prep-only   only steps 1-4 (analysis, sfx, project)     --fresh  throw away saved chunks
-       --no-preview  skip stills                                   --crf N  quality (default 17, lower = better)
+HARUN - 2D Bangladeshi school comedy | Remotion | 1080x1920 @ 60fps | single-file builder
+-----------------------------------------------------------------------------------------
+Install once (Node.js 18+ and FFmpeg must be on PATH):
+    pip install numpy
+Run:
+    python make_harun.py              # full build + resumable render + audio mix + final mp4
+    python make_harun.py --still 2400 # render one PNG frame (quick look) -> <dir>\\still_2400.png
+    python make_harun.py --audio-only # only rebuild the SFX/music/voice mix
+    python make_harun.py --fresh      # discard saved render chunks and start over
+    python make_harun.py --dir "D:\\other\\folder"   (default below)
+Everything (scene cuts, camera moves, SFX hits) comes from ONE timeline derived from Elevenlabs.mp3,
+so picture and sound cannot drift. Rendered 5-second chunks are kept; re-run to resume.
 """
-import os, sys, json, math, subprocess, shutil, time, re, hashlib, wave, zlib, struct, argparse
-from pathlib import Path
-
-OUT_DIR = Path(os.environ.get("CND_DIR", r"C:\Users\laptop villa\Documents\cnd"))
-AUDIO   = OUT_DIR / "Elevenlabs.mp3"
-WORK    = OUT_DIR / "work"
-PROJ    = WORK / "remotion"
-CHUNKS  = WORK / "chunks"
-STILLS  = OUT_DIR / "previews"
-FINAL   = OUT_DIR / "final_video.mp4"
-FPS, CHUNK_FRAMES = 60, 600
-SR = 44100
-
+import os, sys, re, json, math, time, shutil, hashlib, argparse, subprocess, wave
 try:
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-except Exception:
-    pass
+    import numpy as np
+except ImportError:
+    sys.exit("Missing numpy -> run:  pip install numpy")
 
-# ----------------------------------------------------------------------------- small UI helpers
-T0 = time.time()
-def hms(s):
-    s = int(max(0, s)); return f"{s//3600:d}:{(s%3600)//60:02d}:{s%60:02d}" if s >= 3600 else f"{s//60:02d}:{s%60:02d}"
-def stage(n, total, title):
-    print(f"\n[{n}/{total}] {title}   (elapsed {hms(time.time()-T0)})", flush=True)
-def bar(frac, w=34):
-    frac = min(1.0, max(0.0, frac)); k = int(frac * w); return "[" + "#" * k + "-" * (w - k) + f"] {frac*100:5.1f}%"
-def line(txt):
-    sys.stdout.write("\r" + txt.ljust(118)[:118]); sys.stdout.flush()
-def run(cmd, **kw):
-    return subprocess.run(cmd, check=True, **kw)
-def die(msg):
-    print("\nERROR: " + msg); sys.exit(1)
+DEFAULT_DIR = r"C:\Users\laptop villa\Documents\cnd"
+AUDIO_NAME = "Elevenlabs.mp3"
+FPS, CHUNK, SR = 60, 300, 44100
+REF_DUR = 88.920813          # duration of the analysed narration; used to rescale if the file differs
 
-def ensure_numpy():
-    try:
-        import numpy  # noqa
-    except ImportError:
-        print("numpy missing -> installing (one time)...")
-        subprocess.run([sys.executable, "-m", "pip", "install", "numpy"], check=True)
-ensure_numpy()
-import numpy as np
-
-# ----------------------------------------------------------------------------- scenes (story beats)
-# name, narration characters (used to place the cut inside the nearest real pause), tension 0..1
-SCENES = [
-    ("title", 17, .15), ("alert_a", 86, .25), ("alert_b", 147, .35), ("disbelief", 96, .40),
-    ("bathroom", 78, .50), ("texting", 96, .50), ("friend", 149, .60), ("clock", 29, .55),
-    ("alert2", 127, .80), ("door2", 199, .85), ("sirens", 90, .90), ("outside", 107, .95),
-    ("noreply", 77, .90), ("shaking", 102, 1.0), ("knock1", 79, .90), ("knock2", 138, 1.0),
+# id, end-time(s) at the analysed narration, music mood, markers (fraction of scene), sfx [(fraction, name, gain, seconds)]
+SCN = [
+ ("intro",     2.30,"fun",  {},                                   [(0,"birds",.5,2.3),(.04,"pop",.7),(.3,"sparkle",.5)]),
+ ("classone",  4.37,"fun",  {},                                   [(0,"bell",.6),(0,"murmur",.3,2.0),(.7,"pop",.5)]),
+ ("wake",      7.20,"fun",  {"up":.58},                           [(0,"alarm",.5,1.65),(0,"birds",.3,2.8),(.58,"bonk",.7),(.6,"boing",.6),(.64,"yawn",.5)]),
+ ("toilet",    8.60,"fun",  {"plop":.5},                          [(.1,"squeak",.4),(.5,"plop",.9),(.75,"sparkle",.4)]),
+ ("walk",      9.91,"fun",  {},                                   [(0,"steps",.5,1.3),(0,"birds",.3,1.3),(.82,"horn",.5)]),
+ ("late",     13.07,"tense",{"wake":.42,"clk":.72},               [(0,"snore",.5,1.35),(0,"alarm",.35,3.1),(.42,"sting",.8),(.43,"whoosh",.5),(.72,"drip",.5)]),
+ ("rush",     15.25,"fun",  {"forget":.55,"out":.7,"pop":.85},    [(0,"steps",.6,1.4),(0,"whoosh",.6),(.2,"whoosh",.5),(.55,"pop",.7),(.7,"whoosh",.8),(.85,"pop",.7)]),
+ ("street",   18.10,"fun",  {"stop":.62,"board":.8},              [(0,"steps",.7,1.8),(0,"whoosh",.4),(.6,"horn",.5),(.8,"whoosh",.6),(.84,"bonk",.5)]),
+ ("bus",      19.89,"fun",  {"arrive":.82},                       [(0,"bus",.6,1.7),(.82,"brake",.5),(.9,"bell",.5)]),
+ ("fine",     22.03,"fun",  {},                                   [(0,"birds",.4,2.0),(.1,"sparkle",.5),(.92,"gurgle",.5,.3)]),
+ ("lunch",    25.90,"fun",  {"lit":.5},                           [(0,"murmur",.4,1.9),(.47,"bell",.6),(.5,"chalk",.5,1.8)]),
+ ("urge",     27.77,"tense",{"hit":.12},                          [(.1,"gurgle",.9,1.6),(.12,"sting",.9),(.12,"thud",.8),(.5,"heart",.7,1.2)]),
+ ("sweat",    29.20,"tense",{},                                   [(0,"heart",.8,1.4),(0,"gurgle",.3,1.4),(.2,"drip",.6),(.55,"drip",.5),(.8,"drip",.5)]),
+ ("hold",     34.97,"tense",{"clench":.35,"squirm":.6},           [(0,"gurgle",.8,2.0),(.3,"creak",.4),(.35,"heart",.7,3.5),(.6,"creak",.5),(.7,"drip",.5),(.85,"squeak",.4)]),
+ ("forbidden",38.77,"tense",{"bub":.45,"ban":.62},                [(.45,"pop",.7),(.62,"thud",.9),(.62,"sting",.45),(.8,"bonk",.4)]),
+ ("cant",     42.53,"tense",{"home":.1,"cant":.62,"frz":.82},     [(.1,"pop",.6),(.1,"sparkle",.5),(.55,"heart",.6,.9),(.62,"crack",.9),(.63,"sting",.9),(.62,"gurgle",.8,.8)]),
+ ("dash",     46.74,"fun",  {"go":.04,"corr":.16,"acc":.74},      [(.04,"whoosh",.8),(.06,"thud",.7),(.1,"bonk",.5),(.16,"steps",.8,2.4),(.16,"whoosh",.4),(.72,"scratch",.7),(.74,"splat",.95),(.76,"sting",.5)]),
+ ("watery",   52.02,"sad",  {"water":.42,"pool":.6},              [(0,"flush",.6),(.42,"splash",.7),(.6,"drip",.5),(.7,"splat",.5),(.8,"drip",.4)]),
+ ("corridor", 58.67,"tense",{},                                   [(0,"buzz",.5,6.6),(0,"drip",.4),(.3,"splat",.4),(.5,"drip",.5),(.7,"splat",.4)]),
+ ("slip",     63.58,"tense",{"step":.35,"slip":.52,"land":.74},   [(.35,"squish",.8),(.52,"slide",.8),(.74,"thud",1.0),(.75,"bonk",.5),(.8,"drip",.3)]),
+ ("covered",  67.94,"sad",  {"fly":.62},                          [(0,"buzz",.5,4.3),(.3,"drip",.5),(.5,"drip",.5)]),
+ ("cleaner",  73.41,"fun",  {"wash":.35,"send":.62,"point":.78},  [(0,"steps",.5,1.0),(.1,"bonk",.5),(.35,"splash",.85),(.38,"sparkle",.6),(.62,"whoosh",.4),(.8,"bonk",.4)]),
+ ("towelwalk",80.40,"sad",  {"laugh":.5,"zoom":.82},              [(0,"sadtb",.7),(0,"steps",.3,7.0),(.3,"laugh",.5,2.5),(.5,"laugh",.75,3.4)]),
+ ("sink",     84.52,"sad",  {"oath":.24,"hole":.42,"gone":.86},   [(.42,"hole",.8,1.5),(.42,"rumble",.6,1.4),(.88,"pop",.8)]),
+ ("nick",     88.92083,"fun",{"point":.3,"frz":.74,"fade":.93},   [(0,"laugh",.6,3.3),(.3,"bonk",.5),(.3,"sparkle",.5),(.74,"scratch",.8),(.74,"buzz",.3,1.0)]),
 ]
 
-# sentence lengths (characters) of the story, line by line, and how many sentences each scene covers
-SENT_LINES = [[17], [34, 52, 47, 23, 36, 15, 26], [56, 40, 50, 28], [48, 20, 28, 28, 50, 24, 12, 35], [12], [17],
-              [14, 35, 29, 49, 72, 21, 15, 28, 41, 22], [38, 8, 15, 29], [33, 11, 26, 12, 11, 40, 14], [29, 27, 21, 34, 32, 36], [59, 20, 15, 36, 26, 18, 43]]
-SCENE_SENTS = [1, 2, 5, 2, 2, 3, 5, 2, 4, 6, 4, 7, 3, 3, 2, 5]
-
-# ----------------------------------------------------------------------------- 2. voice analysis
-def analyse(force=False):
-    cache = WORK / "analysis.json"
-    key = f"{AUDIO.stat().st_size}-{int(AUDIO.stat().st_mtime)}-v4"
-    if cache.exists() and not force:
-        d = json.loads(cache.read_text(encoding="utf-8"))
-        if d.get("key") == key:
-            print("  using cached analysis"); return d
-    p = subprocess.run(["ffmpeg", "-v", "error", "-i", str(AUDIO), "-f", "f32le", "-ac", "1", "-ar", "22050", "-"],
-                       capture_output=True, check=True)
-    x = np.frombuffer(p.stdout, dtype=np.float32).astype(np.float64); sr = 22050
-    dur = len(x) / sr
-    nf = int(math.ceil(dur * FPS))
-    cs = np.concatenate([[0.0], np.cumsum(x * x)])
-    e = np.minimum((np.arange(nf + 1) * sr / FPS).astype(int), len(x))
-    rms = np.sqrt((cs[e[1:]] - cs[e[:-1]]) / np.maximum(1, e[1:] - e[:-1]))
-    db = 20 * np.log10(rms + 1e-9)
-    p95 = np.percentile(rms, 95) + 1e-9
-    raw = np.clip(rms / p95, 0, 1.4)
-    env = np.zeros(nf); v = 0.0
-    for i in range(nf):                       # fast attack, slow release -> feels like breath of the voice
-        v += (raw[i] - v) * (0.55 if raw[i] > v else 0.10); env[i] = v
-    silent = db < -35
-    # pauses >= 0.3 s
-    pauses, i = [], 0
-    while i < nf:
-        if silent[i]:
-            j = i
-            while j < nf and silent[j]: j += 1
-            if j - i >= int(0.3 * FPS): pauses.append((i, j))
-            i = j
-        else: i += 1
-    # ---- sentence-level alignment: choose, among the real pauses, the ones that best fit the story's sentence lengths
-    sents = [c for ln in SENT_LINES for c in ln]
-    para_end = set(); k = -1
-    for ln in SENT_LINES:
-        k += len(ln); para_end.add(k)
-    rate = (np.count_nonzero(~silent) / FPS) / sum(sents)          # seconds of speech per character
-    P = [(a, b) for a, b in pauses if a > 0.5 * FPS]               # candidate sentence boundaries
-    M, NP = len(sents), len(P); INF = 1e18
-    dp = [[INF] * NP for _ in range(M)]; back = [[-1] * NP for _ in range(M)]
-    def seg_cost(i, t0, t1):
-        exp = sents[i] * rate; act = max(0.05, (t1 - t0) / FPS)
-        return ((act - exp) / (exp + 0.8)) ** 2
-    def bonus(i, j):
-        dur = (P[j][1] - P[j][0]) / FPS
-        return -(1.2 + (1.6 if i in para_end else 0)) * min(dur, 1.2)
-    for j in range(NP):
-        dp[0][j] = seg_cost(0, 0, P[j][0]) + bonus(0, j)
-    for i in range(1, M - 1):
-        for j in range(i - 1, NP):
-            for jp in range(j):
-                if dp[i - 1][jp] >= INF: continue
-                c = dp[i - 1][jp] + seg_cost(i, P[jp][1], P[j][0]) + bonus(i, j)
-                if c < dp[i][j]: dp[i][j] = c; back[i][j] = jp
-    best, bj = INF, -1
-    for j in range(NP):
-        if dp[M - 2][j] < INF:
-            c = dp[M - 2][j] + seg_cost(M - 1, P[j][1], nf)
-            if c < best: best, bj = c, j
-    ends = [0] * (M - 1); j = bj
-    for i in range(M - 2, -1, -1):
-        ends[i] = j; j = back[i][j]
-    sent_t = [int((P[j][0] + P[j][1]) / 2) for j in ends]           # cut in the middle of the pause
-    bounds = [0]; idx = 0
-    for n in SCENE_SENTS[:-1]:
-        idx += n; bounds.append(sent_t[idx - 1])
-    bounds.append(nf)
-    scenes = [dict(i=i, name=SCENES[i][0], start=bounds[i], end=bounds[i + 1], tension=SCENES[i][2]) for i in range(len(SCENES))]
-    d = dict(key=key, fps=FPS, frames=nf, duration=dur, env=[round(float(a), 3) for a in env], scenes=scenes)
-    d["events"] = make_events([(s["start"] / FPS, s["end"] / FPS) for s in scenes])
-    WORK.mkdir(parents=True, exist_ok=True)
-    cache.write_text(json.dumps(d), encoding="utf-8")
-    return d
-
-def make_events(S):
-    """Every sound AND every visual accent is driven by this single list -> picture and sound can't drift apart."""
-    ev = []
-    def add(t, typ, v=1.0, dur=0.0): ev.append(dict(t=round(t, 3), type=typ, v=v, dur=round(dur, 3)))
-    st = lambda i: S[i][0]; en = lambda i: S[i][1]; du = lambda i: S[i][1] - S[i][0]
-    at = lambda i, f: S[i][0] + du(i) * f
-    add(0.10, "alert", 1.0, 1.45); add(0.10, "buzz", 1.0, 1.4)
-    add(at(1, .55), "creak", .5, 1.2)
-    add(en(2) - 1.0, "lampoff", 1, .2)
-    add(at(4, .08), "step", .5); add(at(4, .18), "step", .5); add(at(4, .28), "step", .5); add(at(4, .37), "step", .5)
-    add(at(4, .52), "creak", .8, 1.3); add(at(4, .78), "thud", 1.0)
-    add(at(5, .10), "sent"); add(at(5, .28), "sent"); add(at(5, .64), "pop")
-    add(at(6, .08), "sent"); add(at(6, .46), "pop")
-    add(st(7), "swoosh", 1.0, du(7)); add(st(7), "ticks", 1.0, du(7))
-    add(st(8), "alert", 1.1, 2.0); add(st(8), "boom", 1.0, 3.0)
-    for k in range(3): add(at(8, .45) + k * .55, "knock", .35)
-    for k in range(3): add(at(8, .76) + k * .5, "knock", .3)
-    for k in range(8): add(at(9, .04 + k * .11), "step", .75)
-    add(at(9, .35), "scratch", .8, 1.0); add(at(9, .72), "scratch", .9, 1.1)
-    add(st(10), "boom", .9, 3.0)
-    add(st(10), "siren", 1.0, du(10) + 1.0); add(at(10, .45), "siren2", .55, du(10) * .55 + 1.0)
-    add(st(10) + 2.0, "rumble", .35, max(1.0, du(10) - 2.5))
-    add(st(11), "siren", .35, du(11) + du(12) + 0.5)
-    add(st(11), "caralarm", .75, du(11) + du(12) * .7)
-    for f in (.12, .45, .78): add(at(11, f), "crash", 1.0)
-    add(at(12, .12), "sent"); add(at(12, .32), "sent"); add(at(12, .52), "sent")
-    add(st(13) - .4, "siren", 1.15, du(13) + 1.2); add(st(13) - .2, "siren2", .8, du(13) + 1.0)
-    add(st(13), "rumble", 1.0, du(13)); add(st(13), "boom", .9, 3.0)
-    for f in (.2, .45, .7): add(at(13, f), "crash", .55)
-    add(en(14) - 1.15, "knock", 1.0); add(en(14) - .62, "knock", 1.0)
-    add(at(15, .10), "shout", 1.0, 2.2); add(at(15, .36), "knock", 1.0); add(at(15, .39), "knock", 1.0)
-    add(at(15, .43), "shout", .9, 1.6); add(at(15, .60), "rattle", 1.0, .9)
-    add(at(15, .68), "knock", 1.0); add(at(15, .715), "knock", 1.0); add(at(15, .75), "knock", 1.0)
-    add(at(15, .80), "shout", 1.0, 1.8); add(en(15) - 2.2, "bang", 1.0); add(en(15) - 1.6, "boom", 1.0, 3.0)
-    ev.sort(key=lambda e: e["t"]); return ev
-
-# ----------------------------------------------------------------------------- 3. sound design (numpy synth)
-RNG = np.random.default_rng(7)
-def tt(n): return np.arange(n) / SR
-def noise(n): return RNG.standard_normal(n)
-def fbp(x, lo=None, hi=None):
-    X = np.fft.rfft(x); f = np.fft.rfftfreq(len(x), 1 / SR); m = np.ones_like(f)
-    if lo: m = m / np.sqrt(1 + (lo / np.maximum(f, 1e-3)) ** 4)
-    if hi: m = m / np.sqrt(1 + (f / hi) ** 4)
-    return np.fft.irfft(X * m, len(x))
-def fade(x, a=.01, b=.03):
-    n = len(x); na, nb = max(1, int(a * SR)), max(1, int(b * SR)); w = np.ones(n)
-    w[:na] = np.linspace(0, 1, na); w[-nb:] = np.minimum(w[-nb:], np.linspace(1, 0, nb)); return x * w
-def saw(ph, h=8): return sum(np.sin(k * ph) / k for k in range(1, h + 1))
-def echo(x, taps=((.31, .45), (.73, .28))):
-    y = x.copy()
-    for d, g in taps:
-        k = int(d * SR)
-        if k < len(x): y[k:] += x[:-k] * g
-    return y
-
-def s_knock(v, far=False):
-    n = int(.5 * SR); t = tt(n)
-    body = np.sin(2 * np.pi * (92 + 70 * np.exp(-t * 30)) * t) * np.exp(-t * 13)
-    wood = .5 * np.sin(2 * np.pi * 230 * t) * np.exp(-t * 20) + .25 * np.sin(2 * np.pi * 415 * t) * np.exp(-t * 28)
-    click = .8 * fbp(noise(n), 600, 3500) * np.exp(-t * 90)
-    x = (body + wood + click) * v
-    return fbp(x, None, 520) * 1.5 if far else x
-def s_thump(f0=62, d=.25, a=1.0):
-    n = int(d * SR); t = tt(n); return a * np.sin(2 * np.pi * f0 * (1 + .5 * np.exp(-t * 25)) * t) * np.exp(-t * 17) * (1 - np.exp(-t * 500))
-def s_step(v):
-    n = int(.3 * SR); t = tt(n)
-    return v * (s_thump(68, .3, 1.0) + .5 * fbp(noise(n), 70, 380) * np.exp(-t * 22) + .25 * fbp(noise(n), 900, 3000) * np.exp(-t * 60))
-def s_creak(v, d):
-    n = int(d * SR); t = tt(n); f = 135 + 80 * (t / d) ** 1.5 + 7 * np.sin(2 * np.pi * 9 * t)
-    ph = 2 * np.pi * np.cumsum(f) / SR; x = fbp(saw(ph, 10), 320, 1900) * np.sin(np.pi * t / d) ** 1.6
-    return v * .5 * x / (np.abs(x).max() + 1e-9)
-def s_buzz(d):
-    n = int(d * SR); t = tt(n); gate = (np.sin(2 * np.pi * 3.3 * t) > -.15).astype(float)
-    x = fbp(noise(n), 90, 800) * (.55 + .45 * np.sign(np.sin(2 * np.pi * 52 * t))) + .35 * np.sin(2 * np.pi * 150 * t)
-    return fade(x * gate, .02, .05) * .55
-def s_alert(v, d):
-    n = int(d * SR); t = tt(n); x = np.sin(2 * np.pi * 853 * t) + np.sin(2 * np.pi * 960 * t)
-    return fade(fbp(x, 300, 3600), .02, .08) * .26 * v
-def s_pop():
-    n = int(.4 * SR); t = tt(n); return (np.sin(2 * np.pi * 880 * t) * np.exp(-t * 14) + .8 * np.sin(2 * np.pi * 1320 * (t - .09).clip(0)) * np.exp(-(t - .09).clip(0) * 12) * (t > .09)) * .4
-def s_sent():
-    n = int(.32 * SR); t = tt(n); return fbp(noise(n), 1400, 7000) * np.sin(np.pi * t / .32) ** 2 * .3
-def s_swoosh(d):
-    n = int(d * SR); t = tt(n); x = fbp(noise(n), 400, 5000) * (t / d) ** 2; return fade(x, .2, .2) * .5
-def s_ticks(d):
-    n = int(d * SR); x = np.zeros(n); tm = 0.0; k = 0
-    while tm < d:
-        rate = 3 + 11 * min(1, tm / (d * .7)); i = int(tm * SR); m = int(.05 * SR)
-        if i + m < n:
-            t = tt(m); c = fbp(noise(m), 1500, 6500) * np.exp(-t * 400) + np.sin(2 * np.pi * (1100 if k % 2 else 780) * t) * np.exp(-t * 90) * .6
-            x[i:i + m] += c
-        tm += 1 / rate; k += 1
-    return x * .45
-def s_siren(d, kind="wail"):
-    n = int(d * SR); t = tt(n)
-    if kind == "wail":
-        f = 400 + 420 * (.5 - .5 * np.cos(2 * np.pi * t / 8.5)); x = saw(2 * np.pi * np.cumsum(f) / SR, 6)
-    else:
-        f = np.where((t % 1.9) < .95, 435, 585); f = np.convolve(f, np.ones(400) / 400, "same"); x = saw(2 * np.pi * np.cumsum(f) / SR, 5)
-    x = echo(fbp(x, None, 1800)); return fade(x, .8, .9) * .3
-def s_caralarm(d):
-    n = int(d * SR); t = tt(n); f = 750 + 750 * ((t * 3.2) % 1) ** .7
-    x = np.sign(np.sin(2 * np.pi * np.cumsum(f) / SR)); gate = ((t % 2.3) < 1.8).astype(float)
-    return echo(fbp(x * gate, 400, 2300), ((.4, .4),)) * .22
-def s_crash(v):
-    n = int(1.7 * SR); t = tt(n); x = fbp(noise(n), 150, 5000) * np.exp(-t * 4.5) + 1.1 * s_thump(55, 1.7, 1) * np.exp(-t * 2)
-    for _ in range(14):
-        i = int(RNG.uniform(.05, .9) * SR); m = int(.05 * SR)
-        x[i:i + m] += fbp(noise(m), 3500, 9500) * np.exp(-tt(m) * 140) * RNG.uniform(.3, .8)
-    return v * .8 * x / (np.abs(x).max() + 1e-9)
-def s_scratch(v, d):
-    n = int(d * SR); t = tt(n); am = np.clip(np.sin(2 * np.pi * 2.6 * t) , 0, 1) ** 2
-    return v * .45 * fbp(noise(n), 2200, 6500) * am * np.sin(np.pi * t / d)
-def s_rumble(v, d):
-    n = int(d * SR); t = tt(n); am = .6 + .4 * np.sin(2 * np.pi * 7 * t + np.sin(2 * np.pi * .7 * t) * 3)
-    x = fbp(noise(n), 20, 110) * 6 * am + .5 * np.sin(2 * np.pi * 38 * t) + .3 * np.sin(2 * np.pi * 52 * t)
-    return fade(x, .8, .8) * v * .55
-def s_boom(v, d):
-    n = int(d * SR); t = tt(n); x = np.sin(2 * np.pi * 46 * t) * np.exp(-t * 2.3) + 2.5 * fbp(noise(n), None, 140) * np.exp(-t * 3)
-    return v * .9 * x
-def s_shout(v, d):
-    n = int(d * SR); t = tt(n); f0 = 128 + 28 * np.sin(2 * np.pi * .8 * t) + 38 * (t / d) + 3 * np.sin(2 * np.pi * 6 * t)
-    src = saw(2 * np.pi * np.cumsum(f0) / SR, 30); syl = np.clip(np.sin(2 * np.pi * 2.6 * t) * 3, 0, 1)
-    x = (fbp(src, 650, 950) + .8 * fbp(src, 1050, 1500) + .3 * fbp(src, 2200, 2900)) * syl
-    return v * .55 * fade(fbp(x, None, 2200), .05, .15) / 40
-def s_rattle(d):
-    n = int(d * SR); t = tt(n); return fbp(noise(n), 800, 4800) * (.5 + .5 * np.sign(np.sin(2 * np.pi * 21 * t))) * np.exp(-t * 2.4) * .55 + .2 * np.sin(2 * np.pi * 1850 * t) * np.exp(-t * 7)
-def s_click():
-    n = int(.15 * SR); t = tt(n); return fbp(noise(n), 900, 5500) * np.exp(-t * 130) * .8 + s_thump(90, .15, .6)
-
-def build_sfx(d):
-    N = int(d["duration"] * SR) + SR; L = np.zeros(N); R = np.zeros(N)
-    def put(sig, t0, pan=0.0, g=1.0):
-        i = int(t0 * SR)
-        if i >= N: return
-        sig = sig[:N - i] * g; a = (pan + 1) * math.pi / 4
-        L[i:i + len(sig)] += sig * math.cos(a); R[i:i + len(sig)] += sig * math.sin(a)
-    sc = d["scenes"]; mids = [(s["start"] + s["end"]) / 2 / FPS for s in sc]; tens = [s["tension"] for s in sc]
-    t = tt(N); ten = np.interp(t, mids, tens)
-    # --- continuous bed: drone, air, eerie high tone
-    drone = (np.sin(2 * np.pi * 55 * t + 3 * np.sin(2 * np.pi * .1 * t)) * .5 + np.sin(2 * np.pi * 58.3 * t) * .4 + np.sin(2 * np.pi * 110 * t) * .15)
-    put(drone * (.25 + .75 * ten) * .55, 0, 0)
-    put(np.sin(2 * np.pi * 3136 * t + 2 * np.sin(2 * np.pi * .13 * t)) * .02 * ten ** 2 * (.6 + .4 * np.sin(2 * np.pi * .21 * t)), 0, .2)
-    air = fbp(noise(N), 70, 520) * (.55 + .45 * np.sin(2 * np.pi * .07 * t)) * (.05 + .06 * ten) * 4
-    put(air, 0, 0)
-    # --- heartbeat (from first alert on, speeds up with tension)
-    tm = d["scenes"][1]["start"] / FPS
-    while tm < d["duration"]:
-        k = float(np.interp(tm, mids, tens)); period = 60 / (62 + 70 * k)
-        put(s_thump(60, .26, .8 + .3 * k), tm, 0, .55); put(s_thump(52, .22, .6), tm + .27, 0, .5); tm += period
-    # --- breathing (stops while she holds her breath at the end)
-    stop = d["scenes"][15]["start"] / FPS; tm = d["scenes"][3]["start"] / FPS
-    while tm < stop - 3:
-        k = float(np.interp(tm, mids, tens)); m = int(1.2 * SR)
-        put(fbp(noise(m), 600, 4200) * np.sin(np.pi * tt(m) / 1.2) ** 2 * (.07 + .08 * k), tm, 0)
-        m2 = int(1.4 * SR); put(fbp(noise(m2), 400, 3200) * np.sin(np.pi * tt(m2) / 1.4) ** 2 * (.06 + .07 * k), tm + 1.5, 0)
-        tm += 3.4 - 1.0 * k + RNG.uniform(-.2, .2)
-    # --- scripted events (same list the picture uses)
-    for e in d["events"]:
-        ty, v, du, t0 = e["type"], e["v"], max(e["dur"], .1), e["t"]
-        if ty == "knock":    put(s_knock(v, v < .5), t0, 0, .8 if v >= .5 else .9)
-        elif ty == "thud":   put(s_thump(70, .4, 1.2) + .3 * fbp(noise(int(.4 * SR)), 80, 500) * np.exp(-tt(int(.4 * SR)) * 14), t0, .3, .9)
-        elif ty == "step":   put(s_step(v), t0, RNG.uniform(-.4, .4), .6)
-        elif ty == "creak":  put(s_creak(v, du), t0, -.3, .6)
-        elif ty == "buzz":   put(s_buzz(du), t0, -.5, .9)
-        elif ty == "alert":  put(s_alert(v, du), t0, -.3, 1.0)
-        elif ty == "pop":    put(s_pop(), t0, -.2, .8)
-        elif ty == "sent":   put(s_sent(), t0, .2, .7)
-        elif ty == "swoosh": put(s_swoosh(du), t0, 0, .6)
-        elif ty == "ticks":  put(s_ticks(du), t0, .25, .8)
-        elif ty == "boom":   put(s_boom(v, du), t0, 0, .8)
-        elif ty == "siren":  put(s_siren(du, "wail"), t0, -.35, v)
-        elif ty == "siren2": put(s_siren(du, "hilo"), t0, .35, v)
-        elif ty == "caralarm": put(s_caralarm(du), t0, .6, v)
-        elif ty == "crash":  put(s_crash(v), t0, RNG.uniform(-.5, .5), .75)
-        elif ty == "scratch": put(s_scratch(v, du), t0, .1, .8)
-        elif ty == "rumble": put(s_rumble(v, du), t0, 0, .9)
-        elif ty == "shout":  put(s_shout(v, du), t0, .15, .6)
-        elif ty == "rattle": put(s_rattle(du), t0, .1, .8)
-        elif ty == "bang":   put(s_knock(1.4) * 1.3, t0, 0, .9); put(s_crash(.6), t0, 0, .8)
-        elif ty == "lampoff": put(s_click(), t0, -.6, .8)
-    m = max(np.abs(L).max(), np.abs(R).max()) + 1e-9
-    n = int(d["duration"] * SR); return L[:n] / m * .95, R[:n] / m * .95
-
-def write_wav(path, L, R):
-    a = (np.stack([L, R], 1) * 32767).astype("<i2")
-    with wave.open(str(path), "wb") as w:
-        w.setnchannels(2); w.setsampwidth(2); w.setframerate(SR); w.writeframes(a.tobytes())
-
-def make_audio(d, sfx_gain=.60):
-    wav = WORK / "sfx_bed.wav"; mix = WORK / "final_mix.wav"
-    if not wav.exists() or not mix.exists() or wav.stat().st_mtime < (WORK / "analysis.json").stat().st_mtime:
-        print("  synthesising sound-design bed ...", flush=True)
-        L, R = build_sfx(d); write_wav(wav, L, R)
-        print("  mixing (voice on top, SFX ducked under the voice) ...", flush=True)
-        graph = (f"[0:a]aformat=sample_rates={SR}:channel_layouts=stereo,asplit=2[v][sc];"
-                 f"[1:a]volume={sfx_gain}[s];"
-                 "[s][sc]sidechaincompress=threshold=0.015:ratio=10:attack=15:release=450:makeup=1[sd];"
-                 "[v][sd]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.96[a]")
-        base = ["ffmpeg", "-y", "-v", "error", "-i", str(AUDIO), "-i", str(wav), "-filter_complex", graph, "-map", "[a]", "-ar", "48000"]
-        r = subprocess.run(base + [str(mix)], capture_output=True, text=True)
-        if r.returncode != 0:      # very old ffmpeg without amix normalize=0
-            graph = graph.replace("amix=inputs=2:duration=first:normalize=0", "amix=inputs=2:duration=first,volume=2")
-            base[base.index("-filter_complex") + 1] = graph; run(base + [str(mix)])
-    else:
-        print("  using cached audio mix")
-    return mix
-
-# ----------------------------------------------------------------------------- 4. Remotion project files
-def write_png(path, arr):
-    h, w, _ = arr.shape; raw = b"".join(b"\x00" + arr[y].tobytes() for y in range(h))
-    def ch(t, b): return struct.pack(">I", len(b)) + t + b + struct.pack(">I", zlib.crc32(t + b) & 0xffffffff)
-    Path(path).write_bytes(b"\x89PNG\r\n\x1a\n" + ch(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)) + ch(b"IDAT", zlib.compress(raw, 6)) + ch(b"IEND", b""))
-
-def make_textures(pub):
-    r = np.random.default_rng(3)
-    g = np.clip(r.normal(128, 46, (256, 256)), 0, 255).astype(np.uint8)
-    write_png(pub / "grain.png", np.dstack([g, g, g, np.full_like(g, 255)]))
-    n = r.standard_normal((512, 512)); F = np.fft.fft2(n); fy = np.fft.fftfreq(512)[:, None]; fx = np.fft.fftfreq(512)[None, :]
-    n = np.real(np.fft.ifft2(F * np.exp(-(fx ** 2 + fy ** 2) * 900))); n = (n - n.min()) / (n.max() - n.min())
-    p = (110 + n * 70).astype(np.uint8); write_png(pub / "paper.png", np.dstack([p, p, p, np.full_like(p, 255)]))
-
-def scaffold(d):
-    src = PROJ / "src"; pub = PROJ / "public"; src.mkdir(parents=True, exist_ok=True); pub.mkdir(exist_ok=True)
-    for name, text in FILES.items():
-        f = PROJ / name; f.parent.mkdir(parents=True, exist_ok=True); f.write_text(text, encoding="utf-8")
-    (src / "analysis.json").write_text(json.dumps({k: d[k] for k in ("frames", "fps", "env", "scenes", "events")}), encoding="utf-8")
-    if not (pub / "grain.png").exists(): make_textures(pub)
-
-def which(n):
-    p = shutil.which(n) or shutil.which(n + ".cmd") or shutil.which(n + ".exe"); return p
-def npm_install():
-    if (PROJ / "node_modules" / "@remotion" / "renderer").exists(): print("  node_modules present"); return
-    npm = which("npm") or die("npm not found - install Node.js 18+ from nodejs.org")
-    print("  installing Remotion + dependencies (first run only, a few minutes) ...", flush=True)
-    p = subprocess.Popen([npm, "install", "--no-audit", "--no-fund", "--loglevel=error"], cwd=PROJ, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    t = time.time()
-    while p.poll() is None:
-        line(f"  npm install ... {hms(time.time()-t)}"); time.sleep(1)
-    print()
-    if p.returncode != 0: die("npm install failed:\n" + p.stdout.read()[-1500:])
-
-# ----------------------------------------------------------------------------- 5/6. render with resume
-def probe_frames(f):
-    try:
-        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(f)],
-                           capture_output=True, text=True); return int(r.stdout.strip().split(",")[0])
-    except Exception: return -1
-
-def source_signature(d):
-    h = hashlib.sha1()
-    for name in sorted(FILES): h.update(FILES[name].encode())
-    h.update(json.dumps(d["scenes"]).encode()); h.update(json.dumps(d["events"]).encode()); return h.hexdigest()[:16]
-
-def render_all(d, args):
-    total = d["frames"]; CHUNKS.mkdir(parents=True, exist_ok=True); STILLS.mkdir(exist_ok=True)
-    sig = source_signature(d); sf = CHUNKS / ".sig"
-    if args.fresh or (sf.exists() and sf.read_text() != sig):
-        if any(CHUNKS.glob("chunk_*.mp4")): print("  scene timing / animation code changed -> old chunks discarded")
-        for f in CHUNKS.glob("*"): f.unlink()
-    sf.write_text(sig)
-    chunks, done_frames = [], 0
-    for idx, a in enumerate(range(0, total, CHUNK_FRAMES)):
-        b = min(total - 1, a + CHUNK_FRAMES - 1); out = CHUNKS / f"chunk_{idx:03d}.mp4"
-        if out.exists() and probe_frames(out) == b - a + 1: done_frames += b - a + 1; continue
-        if out.exists(): out.unlink()
-        chunks.append(dict(idx=idx, **{"from": a, "to": b}, out=str(out)))
-    n_chunks = math.ceil(total / CHUNK_FRAMES)
-    stills = []
-    if not args.no_preview:
-        for s in d["scenes"]:
-            fr = int(s["start"] + (s["end"] - s["start"]) * .55); stills.append(dict(frame=fr, out=str(STILLS / f"scene_{s['i']:02d}_{s['name']}.jpg")))
-    todo_stills = [s for s in stills if not Path(s["out"]).exists()]
-    if not chunks and not todo_stills:
-        print(f"  all {n_chunks} chunks already rendered - nothing to do"); return
-    print(f"  {done_frames}/{total} frames already saved from earlier runs; rendering {len(chunks)} chunk(s) of {CHUNK_FRAMES} frames", flush=True)
-    job = dict(stills=todo_stills, chunks=chunks, crf=args.crf, concurrency=args.concurrency)
-    (WORK / "job.json").write_text(json.dumps(job), encoding="utf-8")
-    node = which("node") or die("node not found")
-    p = subprocess.Popen([node, "render.mjs", str(WORK / "job.json")], cwd=PROJ, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
-    t0 = time.time(); base_done = done_frames; cur = {}; finished = 0; first = None
-    for raw in p.stdout:
-        raw = raw.strip()
-        if not raw.startswith("@@"):
-            if raw and not raw.startswith("("): print("\n  " + raw[:160])
-            continue
-        m = json.loads(raw[2:]); ev = m["ev"]
-        if ev == "bundling": line("  bundling animation code ...")
-        elif ev == "bundle": line(f"  bundling animation code ... {int(m['p'])}%")
-        elif ev == "still":
-            print(f"\n  preview still saved (frame {m['frame']})  -> {STILLS}", end="")
-            if first is None: first = time.time()
-        elif ev == "frames":
-            cur[m["chunk"]] = m["done"]
-            done = base_done + sum((c["to"] - c["from"] + 1) for c in chunks if c["idx"] not in cur and c["idx"] < m["chunk"]) + m["done"]
-            el = time.time() - t0; fresh = done - base_done; rate = fresh / el if el > 1 else 0
-            eta = (total - done) / rate if rate > 0 else 0
-            line(f"  {bar(done/total)} chunk {m['chunk']+1}/{n_chunks} frame {done}/{total} {rate:4.1f} fps  elapsed {hms(el)}  eta {hms(eta)}")
-        elif ev == "chunk_done":
-            finished += 1
-        elif ev == "done": print()
-    if p.wait() != 0: die("renderer stopped. Re-run the script - finished chunks are kept and it will resume.")
-
-def assemble(d):
-    files = sorted(CHUNKS.glob("chunk_*.mp4")); need = math.ceil(d["frames"] / CHUNK_FRAMES)
-    if len(files) != need: die(f"expected {need} chunks, found {len(files)} - re-run to finish rendering")
-    lst = WORK / "concat.txt"; lst.write_text("".join(f"file '{f.as_posix()}'\n" for f in files), encoding="utf-8")
-    mix = WORK / "final_mix.wav"; dur = d["frames"] / FPS
-    cmd = ["ffmpeg", "-y", "-v", "error", "-stats", "-f", "concat", "-safe", "0", "-i", str(lst), "-i", str(mix), "-map", "0:v", "-map", "1:a",
-           "-c:v", "copy", "-c:a", "aac", "-b:a", "320k", "-t", f"{dur:.4f}", "-movflags", "+faststart", str(FINAL)]
-    print("  joining chunks + muxing audio ...", flush=True); run(cmd)
-    def sd(kind):
-        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", kind, "-show_entries", "stream=duration", "-of", "csv=p=0", str(FINAL)], capture_output=True, text=True)
-        try: return float(r.stdout.strip())
-        except Exception: return 0
-    v, a = sd("v:0"), sd("a:0"); n = probe_frames(FINAL)
-    print(f"  video {v:.3f}s ({n} frames) | audio {a:.3f}s | offset {abs(v-a)*1000:.0f} ms")
-    if n != d["frames"] or abs(v - a) > 0.05:
-        print("  timing mismatch from stream-copy -> re-encoding once to guarantee frame-exact sync ...", flush=True)
-        run(["ffmpeg", "-y", "-v", "error", "-stats", "-f", "concat", "-safe", "0", "-i", str(lst), "-i", str(mix), "-map", "0:v", "-map", "1:a", "-vf", f"fps={FPS}",
-             "-c:v", "libx264", "-crf", "15", "-preset", "slow", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "320k", "-t", f"{dur:.4f}", "-movflags", "+faststart", str(FINAL)])
-
-# ----------------------------------------------------------------------------- main
-def main():
-    ap = argparse.ArgumentParser(); ap.add_argument("--prep-only", action="store_true"); ap.add_argument("--fresh", action="store_true")
-    ap.add_argument("--no-preview", action="store_true"); ap.add_argument("--crf", type=int, default=17); ap.add_argument("--concurrency", type=int, default=None)
-    args = ap.parse_args(); total_stages = 6
-    OUT_DIR.mkdir(parents=True, exist_ok=True); WORK.mkdir(exist_ok=True)
-    stage(1, total_stages, "checking tools")
-    for tool in ("ffmpeg", "ffprobe"): which(tool) or die(f"{tool} not found - install FFmpeg and add it to PATH")
-    if not args.prep_only: which("node") or die("Node.js not found - install Node 18+ from nodejs.org")
-    AUDIO.exists() or die(f"audio not found: {AUDIO}")
-    print("  ok")
-    stage(2, total_stages, "analysing the voice -> scene cuts locked to real pauses")
-    d = analyse(); print(f"  {d['duration']:.2f}s of audio = {d['frames']} frames @ {FPS} fps, {len(d['scenes'])} scenes, {len(d['events'])} sound/visual cues")
-    lines = [f"scene {s['i']:2d} {s['name']:10s} {s['start']/FPS:7.2f}s -> {s['end']/FPS:7.2f}s" for s in d["scenes"]]
-    (OUT_DIR / "sync_report.txt").write_text("\n".join(lines), encoding="utf-8"); print("  scene timing saved to sync_report.txt")
-    stage(3, total_stages, "sound design + mix (voice louder than effects)")
-    make_audio(d)
-    stage(4, total_stages, "building the Remotion project")
-    scaffold(d)
-    if args.prep_only: print("  prep-only: project written to", PROJ); return
-    npm_install()
-    stage(5, total_stages, "rendering (resumable - safe to stop with Ctrl+C and run again)")
-    render_all(d, args)
-    stage(6, total_stages, "assembling final video")
-    assemble(d)
-    print(f"\nDONE  ->  {FINAL}   (total {hms(time.time()-T0)})")
-
-# ============================================================================= embedded Remotion project
-FILES = {}
-FILES["package.json"] = r'''{
-  "name": "horror-anim", "version": "1.0.0", "private": true, "type": "module",
-  "dependencies": {
-    "@remotion/bundler": "4.0.250", "@remotion/cli": "4.0.250", "@remotion/renderer": "4.0.250", "remotion": "4.0.250",
-    "react": "18.3.1", "react-dom": "18.3.1"
-  },
-  "devDependencies": { "@types/react": "18.3.3", "typescript": "5.5.4" }
-}
+FILES = {}   # filled below (JS sources)
+FILES["package.json"] = r'''{"name":"harun","version":"1.0.0","private":true,"dependencies":{}}'''
+FILES["render.js"] = r'''
+const {bundle}=require('@remotion/bundler');
+const {renderMedia,renderStill,selectComposition}=require('@remotion/renderer');
+const path=require('path'),fs=require('fs');
+const log=o=>console.log(JSON.stringify(o));
+(async()=>{
+ const mode=process.argv[2];
+ const tl=JSON.parse(fs.readFileSync(path.join('src','timeline.json')));
+ const serveUrl=await bundle({entryPoint:path.resolve('src','index.jsx'),onProgress:p=>{if(p%25===0)log({ev:'bundle',p})}});
+ const comp=await selectComposition({serveUrl,id:'Harun'});
+ if(mode==='still'){await renderStill({composition:comp,serveUrl,frame:+process.argv[3],output:process.argv[4],imageFormat:'png'});log({ev:'all'});return;}
+ const CH=+process.argv[3],conc=+process.argv[4]||null,dir=process.argv[5],total=tl.totalFrames,n=Math.ceil(total/CH);
+ for(let i=0;i<n;i++){
+  const a=i*CH,b=Math.min(total-1,a+CH-1),fin=path.join(dir,'chunk_'+String(i).padStart(4,'0')+'.mp4'),tmp=fin+'.part.mp4';
+  if(fs.existsSync(fin)){log({ev:'skip',i,n,frames:b-a+1});continue;}
+  if(fs.existsSync(tmp))fs.unlinkSync(tmp);
+  let last=-10;
+  await renderMedia({composition:comp,serveUrl,codec:'h264',outputLocation:tmp,frameRange:[a,b],crf:14,pixelFormat:'yuv420p',x264Preset:'medium',muted:true,concurrency:conc,imageFormat:'jpeg',jpegQuality:100,
+   onProgress:p=>{if(p.renderedFrames-last>=6||p.renderedFrames===b-a+1){last=p.renderedFrames;log({ev:'prog',i,n,done:p.renderedFrames,enc:p.encodedFrames,total:b-a+1})}}});
+  fs.renameSync(tmp,fin);log({ev:'done',i,n,frames:b-a+1});
+ }
+ log({ev:'all'});
+})().catch(e=>{console.error(e);process.exit(1)});
 '''
-FILES["tsconfig.json"] = r'''{ "compilerOptions": { "target": "ES2020", "module": "ESNext", "moduleResolution": "bundler", "jsx": "react-jsx", "strict": false, "skipLibCheck": true, "resolveJsonModule": true, "esModuleInterop": true, "noEmit": true }, "include": ["src"] }
+FILES["lib.jsx"] = r'''
+import React,{createContext,useContext} from 'react';
+import {useCurrentFrame,Freeze} from 'remotion';
+export const C={navy:'#2b3a5c',navyD:'#1d2740',beige:'#e6d5b4',beigeL:'#f1e6cc',yel:'#f1d98a',brown:'#8d6b49',brownD:'#5a4230',off:'#f6f1e4',skin:'#c99770',ink:'#1c1a24',green:'#3d6a55',red:'#d8473b',gold:'#f4b400',poo:'#dcaa22',pooD:'#9c7410',blue:'#8fd3ff',pink:'#e58f98'};
+export const clamp=(v,a=0,b=1)=>Math.min(b,Math.max(a,v));
+export const lerp=(a,b,t)=>a+(b-a)*t;
+export const eo=t=>1-Math.pow(1-clamp(t),3);
+export const eio=t=>{t=clamp(t);return t<.5?4*t*t*t:1-Math.pow(-2*t+2,3)/2};
+export const back=t=>{t=clamp(t);return 1+2.70158*Math.pow(t-1,3)+1.70158*Math.pow(t-1,2)};
+export const kf=(t,pts,ease=eio)=>{if(t<=pts[0][0])return pts[0][1];for(let i=1;i<pts.length;i++){if(t<=pts[i][0]){const[a,u]=pts[i-1],[b,v]=pts[i];return lerp(u,v,ease((t-a)/(b-a)))}}return pts[pts.length-1][1]};
+export const rnd=n=>{const s=Math.sin(n*127.1+311.7)*43758.5453;return s-Math.floor(s)};
+export const jit=(f,a,s=0)=>(rnd(f*1.7+s)-.5)*2*a;
+export const mix=(a,b,t)=>{const q=c=>[1,3,5].map(i=>parseInt(c.slice(i,i+2),16));const A=q(a),B=q(b);return '#'+A.map((v,i)=>Math.round(v+(B[i]-v)*clamp(t)).toString(16).padStart(2,'0')).join('')};
+export const ScCtx=createContext(null);
+export const useSc=()=>{const sc=useContext(ScCtx),f=useCurrentFrame();return{f,t:f/60,p:f/Math.max(1,sc.frames-1),d:sc.frames/60,frames:sc.frames,ev:sc.ev,sc}};
+export const foc=(cx,cy,s)=>[s,-s*(cx-540),-s*(cy-960)];
+const camAt=(p,k)=>k?[1,2,3].map(j=>kf(p,k.map(a=>[a[0],a[j]]))):[1,0,0];
+export const Frz=({at,children})=>{const {f}=useSc();return f>=at?<Freeze frame={at}>{children}</Freeze>:children};
+const Defs=()=>{const sp=[];for(let i=0;i<60;i++)sp.push(<circle key={i} cx={rnd(i)*180} cy={rnd(i+99)*180} r={.6+rnd(i+7)*1.7} fill="#5a4230" opacity={.1+rnd(i+3)*.25}/>);
+return <defs><pattern id="grain" width="180" height="180" patternUnits="userSpaceOnUse">{sp}</pattern>
+<radialGradient id="vig" cx="50%" cy="50%" r="78%"><stop offset="55%" stopColor="#1d2740" stopOpacity="0"/><stop offset="100%" stopColor="#1d2740" stopOpacity=".75"/></radialGradient>
+<linearGradient id="skyg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stopColor="#b9d2d6"/><stop offset="1" stopColor="#f7ebc6"/></linearGradient>
+<linearGradient id="beam" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stopColor="#fff3b0" stopOpacity=".5"/><stop offset="1" stopColor="#fff3b0" stopOpacity="0"/></linearGradient>
+<radialGradient id="spot" cx="50%" cy="62%" r="55%"><stop offset="35%" stopColor="#10162a" stopOpacity="0"/><stop offset="100%" stopColor="#10162a" stopOpacity=".85"/></radialGradient><clipPath id="eyeclip"><ellipse rx="25" ry="29"/></clipPath></defs>};
+export const Stage=({children,cam,shake=0,dark=0,tint,flash=0,filter,post})=>{const {f,p}=useSc();const[s,x,y]=camAt(p,cam);
+return <svg width="1080" height="1920" viewBox="0 0 1080 1920" style={{display:'block',filter}}><Defs/>
+<g transform={`translate(${540+x+(shake?jit(f,shake):0)} ${960+y+(shake?jit(f,shake,9):0)}) scale(${s}) translate(-540 -960)`}>{children}</g>
+{tint&&<rect width="1080" height="1920" fill={tint[0]} opacity={tint[1]}/>}
+<rect width="1080" height="1920" fill="url(#grain)" opacity=".55"/>
+<rect width="1080" height="1920" fill="url(#vig)" opacity={clamp(.6+dark,0,1)}/>
+{post}{flash>0&&<rect width="1080" height="1920" fill="#fff" opacity={flash}/>}</svg>};
 '''
-FILES["render.mjs"] = r'''import {bundle} from '@remotion/bundler';
-import {renderMedia, renderStill, selectComposition} from '@remotion/renderer';
-import path from 'node:path';
-import fs from 'node:fs';
-import {fileURLToPath} from 'node:url';
-const here = path.dirname(fileURLToPath(import.meta.url));
-const job = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-const log = (o) => console.log('@@' + JSON.stringify(o));
-(async () => {
-  log({ev: 'bundling'});
-  const serveUrl = await bundle({entryPoint: path.join(here, 'src/index.ts'), publicDir: path.join(here, 'public'), onProgress: (p) => log({ev: 'bundle', p})});
-  const comp = await selectComposition({serveUrl, id: 'Main', timeoutInMilliseconds: 180000});
-  for (const s of job.stills) {
-    await renderStill({composition: comp, serveUrl, frame: s.frame, output: s.out, imageFormat: 'jpeg', jpegQuality: 92, timeoutInMilliseconds: 180000});
-    log({ev: 'still', frame: s.frame});
-  }
-  for (const c of job.chunks) {
-    const tmp = c.out + '.part.mp4';
-    let last = -1;
-    await renderMedia({
-      composition: comp, serveUrl, codec: 'h264', outputLocation: tmp, frameRange: [c.from, c.to], muted: true,
-      crf: job.crf, pixelFormat: 'yuv420p', x264Preset: 'medium', imageFormat: 'jpeg', jpegQuality: 100,
-      concurrency: job.concurrency, timeoutInMilliseconds: 240000,
-      onProgress: ({renderedFrames}) => { if (renderedFrames !== last) { last = renderedFrames; log({ev: 'frames', chunk: c.idx, done: renderedFrames}); } },
-    });
-    fs.renameSync(tmp, c.out);
-    log({ev: 'chunk_done', chunk: c.idx});
-  }
-  log({ev: 'done'});
-})().catch((e) => { console.error(e); process.exit(1); });
+FILES["fx.jsx"] = r'''
+import React from 'react';
+import {C,clamp,back,eo,rnd,useSc} from './lib';
+const O={stroke:C.ink,strokeWidth:4,strokeLinejoin:'round',strokeLinecap:'round'};
+export const Sweat=({x=0,y=0,n=3,sp=1.2,s=1,spread=55,drop=90})=>{const{f}=useSc();return <g transform={`translate(${x} ${y}) scale(${s})`}>{Array.from({length:n},(_,i)=>{const ph=((f*sp*.6+i*(60/n))%60)/60;return <path key={i} transform={`translate(${(rnd(i*3+1)-.5)*2*spread} ${ph*drop}) scale(${Math.min(1,ph*6)*(1-ph*.3)})`} opacity={1-ph*ph} d="M0 -22 Q15 2 0 14 Q-15 2 0 -22Z" fill={C.blue} {...O} strokeWidth="3.5"/>})}</g>};
+export const Burst=({cx,cy,n=24,r0=260,r1=1000,w=10,col='#fff',op=.55,k=3})=>{const{f}=useSc();const sd=Math.floor(f/k);return <g opacity={op}>{Array.from({length:n},(_,i)=>{const a=(i/n)*6.283+rnd(sd+i)*.25,l0=r0+rnd(sd*3+i)*90,l1=r1-rnd(sd+i*5)*250;return <line key={i} x1={cx+Math.cos(a)*l0} y1={cy+Math.sin(a)*l0} x2={cx+Math.cos(a)*l1} y2={cy+Math.sin(a)*l1} stroke={col} strokeWidth={w*(.5+rnd(i))} strokeLinecap="round"/>})}</g>};
+export const Speed=({n=14,dir=1,col='#fff',op=.5,y0=300,y1=1700,sp=60,len=260})=>{const{f}=useSc();return <g opacity={op}>{Array.from({length:n},(_,i)=>{const y=y0+rnd(i)*(y1-y0),x=(((f*sp*dir+i*229)%1500)+1500)%1500-210;return <rect key={i} x={x} y={y} width={len*(.5+rnd(i+3))} height={6+rnd(i+8)*8} rx="5" fill={col}/>})}</g>};
+export const Star=({x,y,r=140,t=1,rot=0,col=C.gold,n=11})=>{if(t<=0)return null;const sc=back(t);const pts=Array.from({length:n*2},(_,i)=>{const a=(i/(n*2))*6.283,R=i%2?r*.55:r*(.9+rnd(i)*.2);return`${Math.cos(a)*R},${Math.sin(a)*R}`}).join(' ');return <g transform={`translate(${x} ${y}) rotate(${rot}) scale(${sc})`}><polygon points={pts} fill={col} {...O} strokeWidth="6"/><polygon points={pts} fill="#fff" opacity=".45" transform="scale(.55)"/></g>};
+export const Bubble=({x,y,w=430,h=330,t=1,tail=[-130,250],children})=>{if(t<=0)return null;const sc=back(t);const cs=Array.from({length:12},(_,i)=>{const a=i/12*6.283;return[Math.cos(a)*w*.42,Math.sin(a)*h*.4,h*.24+rnd(i)*12]});const tl=[[.25,22],[.55,15],[.85,10]].map(([k,r])=>[tail[0]*k+ -20,tail[1]*k,r]);
+const all=[...cs,[0,0,h*.4],...tl];return <g transform={`translate(${x} ${y}) scale(${sc})`}>{all.map((c,i)=><circle key={i} cx={c[0]} cy={c[1]} r={c[2]} fill="#fff" stroke={C.ink} strokeWidth="6"/>)}{all.map((c,i)=><circle key={'b'+i} cx={c[0]} cy={c[1]} r={c[2]-3} fill="#fffdf4"/>)}{children}</g>};
+export const Stink=({x,y,n=3,s=1,col='#7fa84a'})=>{const{f}=useSc();return <g transform={`translate(${x} ${y}) scale(${s})`}>{Array.from({length:n},(_,i)=>{const ph=((f*.8+i*30)%90)/90;return <path key={i} transform={`translate(${(i-(n-1)/2)*46} ${-ph*110})`} opacity={Math.sin(ph*3.14)*.9} d="M0 0 q16 -26 0 -52 q-16 -26 0 -52" fill="none" stroke={col} strokeWidth="9" strokeLinecap="round"/>})}</g>};
+export const Puddle=({x,y,w=300,t=1,col=C.poo})=>{if(t<=0)return null;const rx=w/2*eo(t),ry=w*.085*eo(t);return <g><ellipse cx={x} cy={y} rx={rx} ry={ry} fill={col} stroke={C.pooD} strokeWidth="5"/><ellipse cx={x-rx*.25} cy={y-ry*.25} rx={rx*.4} ry={ry*.3} fill="#fff" opacity=".35"/><circle cx={x+rx*.5} cy={y} r={ry*.28} fill="#fff" opacity=".3"/></g>};
+export const Fly=({cx,cy,r=60,sd=0,s=1})=>{const{f}=useSc();const a=f*.13*(1+rnd(sd)*.5)+sd*2,x=cx+Math.cos(a)*r+Math.sin(f*.9+sd)*8,y=cy+Math.sin(a*1.3)*r*.6+Math.cos(f*1.1+sd)*8,fl=Math.sin(f*2.2)*.5+.5;return <g transform={`translate(${x} ${y}) scale(${s})`}><ellipse cx="-6" cy="-9" rx="9" ry={4+fl*5} fill="#fff" stroke={C.ink} strokeWidth="2" opacity=".85"/><ellipse cx="7" cy="-9" rx="9" ry={4+fl*5} fill="#fff" stroke={C.ink} strokeWidth="2" opacity=".85"/><ellipse rx="11" ry="8" fill={C.ink}/></g>};
+export const Zzz=({x,y,s=1})=>{const{f}=useSc();return <g transform={`translate(${x} ${y}) scale(${s})`}>{[0,1,2].map(i=>{const ph=((f*.7+i*30)%90)/90;return <text key={i} x={ph*60+i*14} y={-ph*150} fontSize={50+i*18} fontWeight="900" fontFamily="Arial Black,Arial" fill="#fff" stroke={C.ink} strokeWidth="5" paintOrder="stroke" opacity={Math.sin(ph*3.14)}>Z</text>})}</g>};
+export const Spark=({x,y,r=30,ph=0})=>{const{f}=useSc();const k=Math.abs(Math.sin((f+ph)*.07));return <path transform={`translate(${x} ${y}) rotate(${(f+ph)*.8}) scale(${k})`} d={`M0 ${-r} Q4 -4 ${r} 0 Q4 4 0 ${r} Q-4 4 ${-r} 0 Q-4 -4 0 ${-r}Z`} fill="#fff7c2" stroke="#e5b800" strokeWidth="3"/>};
+export const Ring=({x,y,t0=0,n=3,gap=8,col='#fff',max=420,w=10,loop=0})=>{const{f}=useSc();return <g>{Array.from({length:n},(_,i)=>{let q=(f-t0-i*gap)/40;if(loop)q=(((q*40)%loop)+loop)%loop/loop;if(q<0||q>1)return null;return <circle key={i} cx={x} cy={y} r={20+q*max} fill="none" stroke={col} strokeWidth={w*(1-q)} opacity={1-q}/>})}</g>};
+export const Puff=({x,y,t0=0,r=80,n=6,col='#efe6cf'})=>{const{f}=useSc();const q=(f-t0)/36;if(q<0||q>1)return null;return <g opacity={1-q}>{Array.from({length:n},(_,i)=>{const a=i/n*6.283;return <circle key={i} cx={x+Math.cos(a)*r*q*1.3} cy={y+Math.sin(a)*r*q*.6-q*30} r={r*.45*(.5+q)} fill={col} stroke="#a89a7c" strokeWidth="4"/>})}</g>};
+export const Marks=({x,y,r=120,t=1,col=C.ink})=>t<=0?null:<g stroke={col} strokeWidth="9" strokeLinecap="round" transform={`translate(${x} ${y}) scale(${back(t)})`}>{[-50,-20,10,40].map(a=><line key={a} x1={Math.cos((a-90)*.01745)*r} y1={Math.sin((a-90)*.01745)*r} x2={Math.cos((a-90)*.01745)*(r+44)} y2={Math.sin((a-90)*.01745)*(r+44)}/>)}</g>;
+export const Gurgle=({x,y,s=1,n=3})=>{const{f}=useSc();return <g transform={`translate(${x} ${y}) scale(${s})`} fill="none" stroke="#8a4b2a" strokeWidth="7" strokeLinecap="round">{Array.from({length:n},(_,i)=><path key={i} transform={`translate(${(i-(n-1)/2)*60} ${Math.sin(f*.5+i*2)*6})`} d="M0 0 q14 -18 0 -36 q-14 -18 0 -36" opacity=".8"/>)}</g>};
+export const Drops=({x,y,t0=0,n=7,sp=14,col=C.blue})=>{const{f}=useSc();const q=(f-t0)/30;if(q<0||q>1)return null;return <g>{Array.from({length:n},(_,i)=>{const a=-3.14+i/(n-1)*3.14;return <circle key={i} cx={x+Math.cos(a)*q*sp*20} cy={y+Math.sin(a)*q*sp*14+q*q*160} r={13*(1-q*.5)} fill={col} stroke={C.ink} strokeWidth="3" opacity={1-q*q}/>})}</g>};
 '''
-FILES["src/index.ts"] = r'''import {registerRoot} from 'remotion';
+FILES["person.jsx"] = r'''
+import React from 'react';
+import {C,clamp,useSc} from './lib';
+import {Sweat} from './fx';
+const OL={stroke:C.ink,strokeWidth:5,strokeLinejoin:'round',strokeLinecap:'round'};
+const MD={happy:{b:[-4,-5],m:'smile'},sleepy:{lid:.6,b:[0,4],m:'flat'},worry:{e:1.08,b:[18,-8],m:'wavy'},panic:{e:1.28,pu:.55,b:[20,-20],m:'wail'},shock:{e:1.35,pu:.45,b:[-4,-26],m:'o'},strain:{e:.9,lid:.4,b:[-24,6],m:'grit'},defeat:{lid:.5,pd:9,b:[22,2],m:'frown'},awkward:{b:[14,-6],m:'smirk',pu:.9},laugh:{shut:1,b:[-6,-12],m:'laugh'},angry:{lid:.3,b:[-26,2],m:'grit'},cry:{lid:.3,b:[24,0],m:'wail',tears:1},content:{shut:1,b:[-6,-4],m:'smile'},grin:{b:[-8,-10],m:'grin'}};
+const D='#6b1f2a';
+const Mouth=({m})=>{switch(m){
+case'smile':return <path d="M-28 -6 Q0 24 28 -6" fill="none" {...OL}/>;
+case'grin':return <path d="M-32 -8 Q0 38 32 -8Z" fill={D} {...OL}/>;
+case'o':return <ellipse rx="13" ry="18" fill={D} {...OL}/>;
+case'flat':return <path d="M-18 4 L18 4" {...OL}/>;
+case'grit':return <g><rect x="-30" y="-10" width="60" height="22" rx="8" fill="#fff" {...OL}/><path d="M-15 -10V12M0 -10V12M15 -10V12" {...OL} strokeWidth="3"/></g>;
+case'wail':return <g><path d="M-34 -10 Q0 -26 34 -10 Q30 44 0 46 Q-30 44 -34 -10Z" fill={D} {...OL}/><ellipse cy="32" rx="16" ry="9" fill="#d96b7a"/></g>;
+case'frown':return <path d="M-24 14 Q0 -8 24 14" fill="none" {...OL}/>;
+case'wavy':return <path d="M-26 4 Q-13 -8 0 4 T26 4" fill="none" {...OL}/>;
+case'smirk':return <path d="M-24 6 Q6 14 28 -8" fill="none" {...OL}/>;
+case'laugh':return <g><path d="M-36 -10 Q0 56 36 -10Z" fill={D} {...OL}/><path d="M-20 14 Q0 30 20 14 Q0 8 -20 14Z" fill="#d96b7a"/></g>;
+default:return null}};
+const HAIR={messy:'M-86 -240 Q-96 -300 -62 -322 L-72 -352 L-42 -334 L-32 -364 L-8 -336 L10 -368 L26 -336 L52 -358 L58 -326 L86 -340 L80 -300 Q96 -280 86 -240 Q62 -282 30 -268 Q0 -292 -30 -268 Q-62 -282 -86 -240Z',
+short:'M-88 -240 Q-96 -322 0 -332 Q96 -322 88 -240 Q70 -284 0 -288 Q-70 -284 -88 -240Z'};
+const ST=[[-22,-132,22],[24,-118,20],[0,-104,24],[-36,-152,13],[34,-150,12],[8,-146,14],[-10,-166,11]];
+export const Person=({x=0,y=1450,s=1.6,flip=false,hair='messy',hc=C.ink,skin=C.skin,top=C.off,bot=C.navy,outfit='uniform',bag=true,mood='happy',look=[0,0],mouth,mess=0,sweat=0,bob=0,ph=0,lamp=0,bend=0,aamp=0,elbow=0,lean=0,sit=false,arms,legs,tilt=0,sq=1,htilt=0,hy=0,glasses=false,stache=false,cheeks=false,op=1,seed=0,shadow=true,eyes})=>{
+const{f}=useSc();const md=MD[mood]||MD.happy;
+const bl=clamp(1-Math.abs(((f+seed*47)%170)-4)/4),idle=Math.sin(f/22+seed)*2.5,sy=sit?48:0;
+const leg=k=>{if(legs&&legs[k])return legs[k];if(sit)return[-90,90];const q=ph+(k==='l'?Math.PI:0);return[-lamp*Math.sin(q),bend*Math.max(0,Math.cos(q))]};
+const arm=k=>{if(arms&&arms[k])return arms[k];const sg=k==='r'?1:-1,q=ph+(k==='r'?0:Math.PI);return[sg*-8-sg*aamp*Math.sin(q),-sg*elbow]};
+const bc=outfit==='towel'?skin:bot,sc=outfit==='towel'||outfit==='saree'?(outfit==='saree'?top:skin):top;
+const Leg=({k,x})=>{const[a,b]=leg(k);return <g transform={`translate(${x} -92) rotate(${a})`}><rect x="-17" y="-4" width="34" height="56" rx="15" fill={bc} {...OL}/>{mess>.15&&<ellipse cx="2" cy="22" rx="14" ry="18" fill={C.poo} stroke={C.pooD} strokeWidth="3"/>}<g transform={`translate(0 46) rotate(${b})`}><rect x="-15" y="-2" width="30" height="36" rx="12" fill={bc} {...OL}/>{mess>.35&&<ellipse cy="12" rx="13" ry="10" fill={C.poo} stroke={C.pooD} strokeWidth="3"/>}<path d="M-16 26 L15 26 L15 33 Q36 35 36 41 Q36 44 30 44 L-16 44Z" fill={C.ink} {...OL}/><path d="M-14 41 H30" stroke="#6a6a78" strokeWidth="3"/></g></g>};
+const Arm=({k})=>{const[a,b]=arm(k);return <g transform={`translate(${k==='r'?52:-52} -158) rotate(${a})`}><rect x="-14" y="-6" width="28" height="48" rx="13" fill={sc} {...OL}/><g transform={`translate(0 40) rotate(${b})`}><rect x="-11" y="-4" width="22" height="42" rx="10" fill={skin} {...OL}/><circle cy="44" r="14" fill={skin} {...OL}/>{mess>.3&&<ellipse cy="18" rx="10" ry="8" fill={C.poo} stroke={C.pooD} strokeWidth="2"/>}</g></g>};
+const lid=Math.max(md.lid||0,bl),e=md.e||1,pu=md.pu||1,lk=eyes||look;
+const eye=sg=><g key={sg} transform={`translate(${sg*31} -243) scale(${e})`}>{md.shut?<path d="M-22 4 Q0 -22 22 4" fill="none" {...OL} strokeWidth="6"/>:<><ellipse rx="25" ry="29" fill="#fff" {...OL}/><g clipPath="url(#eyeclip)"><circle cx={lk[0]*9} cy={lk[1]*10+(md.pd||0)} r={11.5*pu} fill={C.ink}/><circle cx={lk[0]*9-4} cy={lk[1]*10+(md.pd||0)-5} r="3.8" fill="#fff"/><rect x="-30" y="-34" width="60" height={Math.max(0,68*lid)} fill={skin}/>{lid>.05&&<path d={`M-28 ${-34+68*lid} L28 ${-34+68*lid}`} {...OL} strokeWidth="4"/>}</g></>}</g>;
+const brow=sg=><path key={sg} d="M-20 0 L20 0" transform={`translate(${sg*32} ${-286+md.b[1]}) rotate(${sg*md.b[0]})`} {...OL} strokeWidth="8"/>;
+return <g transform={`translate(${x} ${y}) scale(${flip?-s:s} ${s*sq}) rotate(${tilt})`} opacity={op}>
+{shadow&&<ellipse cy="4" rx="78" ry="12" fill="#1d2740" opacity=".22"/>}
+<g transform={`translate(0 ${sy+bob})`}>
+{outfit!=='saree'&&<><Leg k="l" x={-20}/><Leg k="r" x={20}/></>}
+{outfit==='saree'&&<><ellipse cx="-22" cy="-4" rx="22" ry="10" fill={C.ink}/><ellipse cx="26" cy="-4" rx="22" ry="10" fill={C.ink}/></>}
+<g transform={`rotate(${lean} 0 -92)`}>
+{bag&&<rect x="-72" y="-182" width="144" height="108" rx="26" fill="#b6503c" {...OL}/>}
+{outfit==='saree'?<g><path d="M-54 -172 Q0 -184 54 -172 L86 -10 Q0 8 -86 -10Z" fill="#9b3d4a" {...OL}/><path d="M-54 -172 L54 -96 L54 -66 L-54 -142Z" fill="#e7b64c" stroke={C.ink} strokeWidth="4"/><path d="M-30 -100 L-40 -14M0 -90 L0 -8M30 -100 L40 -14" stroke="#6e2430" strokeWidth="4"/></g>
+:outfit==='towel'?<g><path d="M-60 -170 L60 -170 L68 -46 L-68 -46Z" fill="#f2ead6" {...OL}/>{[-134,-100,-66].map(v=><path key={v} d={`M-63 ${v} H63`} stroke={C.red} strokeWidth="9"/>)}<circle cx="18" cy="-156" r="11" fill="#e6dcc2" {...OL} strokeWidth="4"/></g>
+:<g><rect x="-58" y="-104" width="116" height="22" rx="8" fill={bot} {...OL}/><path d="M-52 -172 Q0 -184 52 -172 L58 -90 L-58 -90Z" fill={top} {...OL}/><path d="M-20 -178 L0 -154 L20 -178" fill="#fff" {...OL} strokeWidth="4"/>{outfit==='uniform'&&<path d="M-7 -158 L7 -158 L11 -112 L0 -102 L-11 -112Z" fill={C.navy} {...OL} strokeWidth="4"/>}<rect x="22" y="-146" width="22" height="24" rx="4" fill="none" stroke="#b9ae93" strokeWidth="3"/>{bag&&<path d="M-34 -172 Q-44 -130 -34 -92 M34 -172 Q44 -130 34 -92" fill="none" stroke="#7f3426" strokeWidth="10"/>}</g>}
+{ST.slice(0,Math.ceil(mess*7)).map((q,i)=><g key={i}><ellipse cx={q[0]} cy={q[1]} rx={q[2]} ry={q[2]*.8} fill={C.poo} stroke={C.pooD} strokeWidth="3"/>{mess>.6&&<path d={`M${q[0]} ${q[1]+q[2]*.6} q4 ${q[2]} 0 ${q[2]*1.4}`} stroke={C.poo} strokeWidth="8" strokeLinecap="round"/>}</g>)}
+<Arm k="l"/><Arm k="r"/>
+<g transform={`translate(0 ${hy+idle}) rotate(${htilt} 0 -175)`}>
+<rect x="-15" y="-184" width="30" height="22" fill={skin} {...OL}/>
+<circle cx="-86" cy="-243" r="18" fill={skin} {...OL}/><circle cx="86" cy="-243" r="18" fill={skin} {...OL}/>
+<ellipse cy="-250" rx="87" ry="81" fill={skin} {...OL}/>
+{(hair==='bun')&&<circle cy="-346" r="30" fill={hc} {...OL}/>}
+{hair!=='none'&&<path d={HAIR[hair==='messy'?'messy':'short']} fill={hc} {...OL}/>}
+{mess>.55&&<><ellipse cx="-30" cy="-312" rx="22" ry="14" fill={C.poo} stroke={C.pooD} strokeWidth="3"/><ellipse cx="54" cy="-208" rx="16" ry="11" fill={C.poo} stroke={C.pooD} strokeWidth="3"/></>}
+{cheeks&&<><ellipse cx="-58" cy="-212" rx="16" ry="10" fill={C.pink} opacity=".5"/><ellipse cx="58" cy="-212" rx="16" ry="10" fill={C.pink} opacity=".5"/></>}
+{eye(-1)}{eye(1)}{brow(-1)}{brow(1)}
+{glasses&&<g fill="none" {...OL} strokeWidth="4"><circle cx="-31" cy="-243" r="34"/><circle cx="31" cy="-243" r="34"/><path d="M-3 -243 H3"/></g>}
+<path d="M-7 -222 Q0 -211 8 -222" fill="none" {...OL} strokeWidth="4"/>
+{stache&&<path d="M-30 -206 Q-14 -222 0 -208 Q14 -222 30 -206 Q14 -196 0 -204 Q-14 -196 -30 -206Z" fill={C.ink}/>}
+<g transform="translate(0 -192)"><Mouth m={mouth||md.m}/></g>
+{md.tears&&[-1,1].map(g=><path key={g} d={`M${g*38} -214 q${g*8} 40 0 60`} stroke={C.blue} strokeWidth="9" fill="none" strokeLinecap="round"/>)}
+</g></g></g>
+{sweat>0&&<Sweat x={62} y={-300*s/s+(sy+bob)} n={sweat} s={1.1}/>}
+</g>};
+'''
+FILES["bg.jsx"] = r'''
+import React from 'react';
+import {C,mix,rnd,useSc} from './lib';
+const B={stroke:'#3a3040',strokeWidth:4,strokeLinejoin:'round'};
+export const L=({x,w=1080,children})=>{const o=((x%w)+w)%w;return <g>{[-1,0,1].map(k=><g key={k} transform={`translate(${k*w-o} 0)`}>{children}</g>)}</g>};
+export const Clock=({x,y,r=70,h=8,m=30,ring=0})=>{const{f}=useSc();return <g transform={`translate(${x+ring*Math.sin(f*2)*4} ${y})`}><circle r={r+10} fill="#c2453a" {...B}/><circle r={r} fill={C.off} {...B}/>{Array.from({length:12},(_,i)=><line key={i} x1={Math.sin(i*.5236)*r*.82} y1={-Math.cos(i*.5236)*r*.82} x2={Math.sin(i*.5236)*r*.94} y2={-Math.cos(i*.5236)*r*.94} stroke={C.ink} strokeWidth="4"/>)}<line x2={Math.sin((h%12+m/60)*.5236)*r*.5} y2={-Math.cos((h%12+m/60)*.5236)*r*.5} stroke={C.ink} strokeWidth="7" strokeLinecap="round"/><line x2={Math.sin(m*.1047)*r*.78} y2={-Math.cos(m*.1047)*r*.78} stroke={C.ink} strokeWidth="5" strokeLinecap="round"/><circle r="6" fill={C.ink}/></g>};
+export const BgHome=({day=1})=><g>
+<rect x="-700" width="2480" y="-700" height="2200" fill={mix('#d6c3a0','#efe1bb',day)} {...B} strokeWidth="0"/>
+{[80,260,440,620,800,980].map(x=><rect key={x} x={x} y="0" width="90" height="1500" fill="#000" opacity=".03"/>)}
+<rect y="1455" x="-700" width="2480" height="1365" fill="#a67f58"/>{Array.from({length:7},(_,i)=><line key={i} x1="-700" x2="1780" y1={1500+i*60} y2={1500+i*60} stroke="#7d5d40" strokeWidth="3"/>)}
+<rect y="1440" x="-700" width="2480" height="926" fill="#6f523a" {...B}/>
+<rect x="70" y="330" width="360" height="470" fill="#6f523a" {...B}/><rect x="90" y="350" width="320" height="430" fill={mix('#8fb1c9','#9fd0e8',day)}/><circle cx="330" cy="450" r="60" fill="#fff2a0" opacity={.6+day*.4}/><path d="M250 350V780M90 565H410" stroke="#6f523a" strokeWidth="14"/>
+<path d="M70 330 Q130 560 80 800 L40 800 L40 330Z" fill="#4a5c80" {...B}/><path d="M430 330 Q370 560 420 800 L460 800 L460 330Z" fill="#4a5c80" {...B}/>
+<polygon points="90,780 410,780 760,1450 140,1450" fill="url(#beam)" opacity={.5+day*.4}/>
+<ellipse cx="700" cy="1510" rx="340" ry="46" fill="#e9d79b" stroke="#b79b55" strokeWidth="4"/>
+<rect x="470" y="1235" width="90" height="205" fill="#8d6b49" {...B}/><rect x="460" y="1225" width="110" height="20" fill="#a98159" {...B}/>
+<rect x="545" y="1160" width="26" height="290" fill="#6f523a" {...B}/><rect x="570" y="1370" width="500" height="70" fill="#8d6b49" {...B}/><rect x="580" y="1440" width="30" height="40" fill="#5a4230"/><rect x="1020" y="1440" width="30" height="40" fill="#5a4230"/>
+<rect x="580" y="1290" width="500" height="100" rx="30" fill="#e8dfc6" {...B}/>
+<rect x="760" y="760" width="200" height="140" fill="#c9b58a" {...B}/><rect x="775" y="775" width="170" height="110" fill="#9bb7a0"/><path d="M790 870 L840 810 L880 850 L910 820 L930 870Z" fill="#6f8f72"/>
+</g>;
+export const Blanket=({x=800,y=1290})=><g><path d={`M${x-230} ${y+110} Q${x-200} ${y-40} ${x-60} ${y-30} Q${x+100} ${y-60} ${x+290} ${y} L${x+290} ${y+110}Z`} fill="#4b6286" {...B}/><path d={`M${x-200} ${y+30} Q${x} ${y+0} ${x+280} ${y+40}`} fill="none" stroke="#6d85a8" strokeWidth="10"/></g>;
+export const BgBath=()=><g>
+<rect x="-700" width="2480" y="-700" height="2180" fill="#cfd8c4"/>{Array.from({length:14},(_,i)=><line key={i} x1="-700" x2="1780" y1={i*110} y2={i*110} stroke="#a9b59c" strokeWidth="4"/>)}{Array.from({length:10},(_,i)=><line key={i} y1="0" y2="1480" x1={i*120} x2={i*120} stroke="#a9b59c" strokeWidth="4"/>)}
+<rect y="1450" x="-700" width="2480" height="1370" fill="#9ea88e"/>{Array.from({length:8},(_,i)=><line key={i} x1={i*160} x2={i*160-120} y1="1450" y2="1920" stroke="#7c8770" strokeWidth="4"/>)}
+<rect x="720" y="300" width="230" height="300" fill="#e8f0e8" {...B}/><rect x="740" y="320" width="190" height="260" fill="#bfd9e6"/><path d="M835 320V580M740 450H930" stroke="#6b7a6b" strokeWidth="8"/>
+<rect x="450" y="980" width="220" height="190" rx="16" fill="#f2efe4" {...B}/><circle cx="640" cy="1010" r="14" fill="#c0c0c8" {...B}/>
+<path d="M430 1340 Q420 1260 520 1255 L700 1255 Q800 1260 690 1340 Q640 1450 560 1450 Q470 1440 430 1340Z" fill="#f2efe4" {...B}/><ellipse cx="560" cy="1262" rx="150" ry="30" fill="#e0dccd" {...B}/>
+<path d="M850 1450 L870 1290 L1010 1290 L1030 1450Z" fill="#c9473b" {...B}/><ellipse cx="940" cy="1290" rx="70" ry="14" fill="#a8362c" {...B}/><path d="M940 1300 q-20 -80 40 -100" stroke="#3b7fb8" strokeWidth="10" fill="none"/>
+<rect x="120" y="760" width="12" height="200" fill="#7d8a76"/><path d="M60 780 H220 V1100 Q140 1120 60 1100Z" fill="#e9dcb8" {...B}/>
+</g>;
+export const BgStreet=({x=0,house=false})=><g>
+<rect x="-700" width="2480" y="-700" height="2150" fill="url(#skyg)"/>
+<L x={x*.05+0}>{[[120,260,1],[560,180,.8],[880,340,.9]].map((c,i)=><g key={i} fill="#fff" opacity=".85"><ellipse cx={c[0]} cy={c[1]} rx={150*c[2]} ry={44*c[2]}/><ellipse cx={c[0]+70} cy={c[1]-30} rx={90*c[2]} ry={40*c[2]}/></g>)}</L>
+<L x={x*.25}>{[[30,230,640],[300,180,520],[520,260,700],[820,200,560]].map((b,i)=><g key={i}><rect x={b[0]} y={1380-b[2]} width={b[1]+20} height={b[2]} fill={['#9fb0b5','#b3b9b0','#a2a9ba','#b5aea0'][i]}/>{Array.from({length:6},(_,j)=><rect key={j} x={b[0]+20+(j%2)*b[1]*.45} y={1380-b[2]+40+Math.floor(j/2)*110} width="46" height="64" fill="#e9e3cf" opacity=".7"/>)}</g>)}</L>
+<L x={x*.6}>{[0,1].map(k=><g key={k} transform={`translate(${k*540} 0)`}><rect x="40" y="1130" width="260" height="250" fill={['#d8c48a','#c9d0b0'][k]} {...B}/><polygon points="20,1130 320,1130 290,1070 50,1070" fill="#7e8a96" {...B}/><rect x="120" y="1230" width="70" height="150" fill="#6f523a" {...B}/><rect x="225" y="1190" width="50" height="60" fill="#8fb1c9" {...B}/><rect x="380" y="960" width="18" height="420" fill="#6f523a" {...B}/><path d="M389 1180 Q300 1060 240 1100 M389 1180 Q470 1050 520 1090 M389 1180 Q389 1040 360 1000" stroke="#4e8a52" strokeWidth="26" fill="none" strokeLinecap="round"/></g>)}<rect x="1020" y="800" width="14" height="580" fill="#5a4230"/><path d="M960 840 H1080" stroke="#5a4230" strokeWidth="10"/></L>
+<rect y="1380" x="-700" width="2480" height="975" fill="#d9c9a3" {...B}/><rect y="1455" x="-700" width="2480" height="1365" fill="#6e6f75"/><rect y="1455" x="-700" width="2480" height="912" fill="#58585e"/>
+<L x={x}>{Array.from({length:4},(_,i)=><rect key={i} x={i*270+30} y="1700" width="150" height="16" rx="6" fill="#e8dfc0"/>)}</L>
+{house&&<g><rect x="300" y="1010" width="480" height="400" fill="#d8c48a" {...B}/><polygon points="260,1010 820,1010 760,880 320,880" fill="#7e8a96" {...B}/>{[0,1,2,3,4,5,6].map(i=><line key={i} x1={300+i*70} x2={285+i*72} y1="885" y2="1008" stroke="#5f6b76" strokeWidth="4"/>)}<rect x="480" y="1150" width="120" height="260" fill="#6f523a" {...B}/><circle cx="580" cy="1290" r="7" fill={C.gold}/>{[350,650].map(v=><g key={v}><rect x={v} y="1100" width="100" height="110" fill="#8fb1c9" {...B}/><path d={`M${v+50} 1100V1210M${v} 1155H${v+100}`} stroke="#6f523a" strokeWidth="7"/></g>)}<rect x="260" y="1410" width="560" height="20" fill="#b79b6b" {...B}/></g>}
+</g>;
+export const SchoolFront=({x=0})=><g transform={`translate(${x} 0)`}>
+<rect x="-40" y="760" width="1160" height="700" fill="#e3d29a" {...B}/><rect x="-40" y="1280" width="1160" height="180" fill={C.navy} {...B}/><rect x="-60" y="720" width="1200" height="60" fill="#7a5b3e" {...B}/>
+{[0,1,2,3].map(i=><g key={i}>{[0,1].map(j=><g key={j}><path d={`M${80+i*250} ${1000+j*-0} v-90 q50 -70 100 0 v90Z`} transform={`translate(0 ${j*-200+200})`} fill="#8fb1c9" {...B}/></g>)}</g>)}
+<rect x="470" y="1130" width="140" height="330" fill="#6f523a" {...B}/><rect x="430" y="1060" width="220" height="60" fill="#c9b27a" {...B}/>
+<rect x="870" y="560" width="12" height="900" fill="#d8d4cc" {...B}/><rect x="882" y="580" width="170" height="104" fill="#2f7a4a" {...B}/><circle cx="960" cy="632" r="34" fill="#c93b34"/>
+</g>;
+export const BgSchool=({sx=0})=><g><rect x="-700" width="2480" y="-700" height="2150" fill="url(#skyg)"/><SchoolFront x={sx}/><rect y="1450" x="-700" width="2480" height="1370" fill="#c9b78c"/><rect y="1450" x="-700" width="2480" height="914" fill="#a8966a"/>{Array.from({length:9},(_,i)=><ellipse key={i} cx={i*130+40} cy={1560+rnd(i)*250} rx={30+rnd(i+2)*30} ry="8" fill="#b9a67a"/>)}</g>;
+export const Bus=({x=0,y=1450,s=1,wheel=0,faces})=><g transform={`translate(${x} ${y}) scale(${s})`}>
+<rect x="-380" y="-330" width="760" height="260" rx="36" fill={C.gold} {...B}/><rect x="-380" y="-190" width="760" height="38" fill="#2b2b33"/><rect x="-380" y="-130" width="760" height="60" fill="#e3a200" {...B}/>
+{Array.from({length:6},(_,i)=><g key={i}><rect x={-350+i*112} y="-300" width="92" height="96" rx="12" fill="#bfe0ee" {...B}/>{faces&&faces[i]&&<g clipPath={`url(#bw${i})`}><clipPath id={`bw${i}`}><rect x={-350+i*112} y="-300" width="92" height="96"/></clipPath>{faces[i]}</g>}</g>)}
+<rect x="300" y="-300" width="60" height="150" rx="10" fill="#bfe0ee" {...B}/><rect x="370" y="-130" width="22" height="50" rx="8" fill="#ddd" {...B}/><circle cx="372" cy="-150" r="14" fill="#fff6b0" {...B}/>
+{[-230,230].map(v=><g key={v} transform={`translate(${v} -66) rotate(${wheel})`}><circle r="66" fill="#222" {...B}/><circle r="34" fill="#9b9ba5" {...B}/>{[0,60,120].map(a=><line key={a} x1="-30" x2="30" transform={`rotate(${a})`} stroke="#3a3040" strokeWidth="5"/>)}</g>)}
+</g>;
+export const Desk=({x,y,s=1.6,w=260})=><g transform={`translate(${x} ${y}) scale(${s/1.6}) translate(${-x} ${-y})`}><rect x={x-w/2} y={y-185} width={w} height="18" rx="6" fill="#b88b5c" {...B}/><rect x={x-w/2+14} y={y-167} width={w-28} height="96" fill="#8d6b49" {...B}/><rect x={x-w/2+10} y={y-76} width="14" height="78" fill="#5a4230"/><rect x={x+w/2-24} y={y-76} width="14" height="78" fill="#5a4230"/></g>;
+export const BgClass=({fan=true})=>{const{f}=useSc();return <g>
+<rect x="-700" width="2480" y="-700" height="2180" fill="#e7dcc0"/><rect y="1000" x="-700" width="2480" height="1380" fill="#d3c29a"/><rect y="1000" x="-700" width="2480" height="912" fill="#7a5b3e"/>
+<rect y="1470" x="-700" width="2480" height="1350" fill="#9c7852"/>{Array.from({length:8},(_,i)=><line key={i} x1="-700" x2="1780" y1={1500+i*56} y2={1500+i*56} stroke="#74573b" strokeWidth="3"/>)}
+<rect x="130" y="330" width="820" height="440" rx="10" fill="#7a5b3e" {...B}/><rect x="152" y="352" width="776" height="396" fill="#2f5a48"/>
+<path d="M200 430 q60 -30 120 0 t120 0 M200 520 h300 M200 590 q40 -30 80 0 t80 0 t80 0 M640 450 l100 0 M640 520 l140 0" stroke="#e8e6d8" strokeWidth="7" fill="none" opacity=".75" strokeLinecap="round"/>
+<rect x="152" y="748" width="776" height="16" fill="#a98159"/>
+<Clock x={990} y={250} r={52} h={1} m={20}/>
+<rect x="30" y="210" width="190" height="130" fill="#f3e2a0" {...B}/><rect x="860" y="860" width="170" height="110" fill="#2f7a4a" {...B}/><circle cx="940" cy="915" r="30" fill="#c93b34"/>
+<rect x="40" y="440" width="70" height="300" fill="#8fb1c9" {...B} transform="translate(0 0)" opacity=".0"/>
+<line x1="540" x2="540" y1="0" y2="110" stroke="#444" strokeWidth="8"/>{fan&&<g transform="translate(540 120)"><rect x="-26" y="-16" width="52" height="32" rx="8" fill="#555"/>{[0,120,240].map(a=><ellipse key={a} cx={0} cy={0} rx="230" ry={9} fill="#8a8a96" {...B} strokeWidth="3" transform={`rotate(${a+f*14}) scale(1 ${.4+Math.abs(Math.sin((f*14+a)*.01745))*.0})`} opacity=".85" style={{transformOrigin:'0 0'}}/>)}</g>}
+</g>};
+export const BgCorr=({x=0})=><g>
+<rect x="-700" width="2480" y="-700" height="2180" fill="#ecdca0"/><rect x="-700" width="2480" y="-700" height="1030" fill="#b9ad8a"/><rect y="1130" x="-700" width="2480" height="1230" fill={C.navy}/><rect y="1120" x="-700" width="2480" height="918" fill="#c9b27a" {...B}/>
+<L x={x}>{[0,1].map(k=><g key={k} transform={`translate(${k*540} 0)`}><rect x="40" y="540" width="260" height="910" rx="6" fill="#8d6b49" {...B}/><rect x="80" y="600" width="180" height="200" fill="#bfe0ee" {...B}/><rect x="80" y="840" width="180" height="500" fill="#7a5b3e" opacity=".5"/><circle cx="270" cy="1010" r="12" fill={C.gold}/><rect x="350" y="640" width="160" height="230" fill="#e9dcb8" {...B}/><rect x="370" y="660" width="50" height="60" fill="#f0a39a"/><rect x="430" y="690" width="60" height="50" fill="#9fc3a5"/>{k===0&&<rect x="380" y="330" width="120" height="40" fill="#fff6c0" stroke="#3a3040" strokeWidth="4"/>}</g>)}</L>
+<rect y="1450" x="-700" width="2480" height="1370" fill="#d8c9a0"/>
+<L x={x}>{Array.from({length:6},(_,i)=><line key={i} x1={i*180} x2={i*180-160} y1="1460" y2="1920" stroke="#b7a67c" strokeWidth="4"/>)}</L>
+{[1560,1700,1840].map(v=><line key={v} x1="-700" x2="1780" y1={v} y2={v} stroke="#b7a67c" strokeWidth="4"/>)}
+</g>;
+export const Win=({id,x,y,w,h,children})=><g><clipPath id={id}><rect x={x} y={y} width={w} height={h}/></clipPath><rect x={x} y={y} width={w} height={h} fill="#bfd0c4"/><g clipPath={`url(#${id})`}>{children}</g><rect x={x-8} y={y-8} width={w+16} height={h+16} fill="none" stroke="#6f523a" strokeWidth="16"/></g>;
+'''
+FILES["scenes.jsx"] = r'''
+import React from 'react';
+import {Freeze} from 'remotion';
+import {C,clamp,lerp,eo,eio,back,kf,rnd,mix,jit,useSc,Stage,foc} from './lib';
+import {Person} from './person';
+import * as X from './fx';
+import {BgHome,Blanket,BgBath,BgStreet,Bus,SchoolFront,BgSchool,BgClass,Desk,BgCorr,Clock,Win,L} from './bg';
+const GY=1450,H=1.6,PI=Math.PI;
+const K=i=>({skin:['#c18d66','#d4a47e','#b57d57','#c99770'][i%4],hc:['#1c1a24','#2a2230','#3a2a22'][i%3],hair:['short','messy','short','bun'][i%4],bag:false});
+const TEACH={hair:'short',hc:'#8a8794',top:'#9db4c9',bot:'#3b3b48',outfit:'shirt',bag:false,glasses:true,stache:true,skin:'#b98a63'};
+const Hold=({a,n,children})=>{const{f}=useSc();return f>=a&&f<a+n?<Freeze frame={a}>{children}</Freeze>:children};
+const Toilet=({x,y,s=1})=><g transform={`translate(${x} ${y}) scale(${s})`} stroke={C.ink} strokeWidth="6" strokeLinejoin="round"><rect x="-30" y="-120" width="90" height="70" rx="8" fill="#f2efe4"/><path d="M-70 -50 H70 Q60 30 10 40 H-10 Q-60 30 -70 -50Z" fill="#f2efe4"/><rect x="-24" y="40" width="48" height="28" fill="#e0dccd"/></g>;
+const Kids=({n=3,y=1330,xs,s=1.05,mood='worry',look=[1,0]})=>xs.map((x,i)=><g key={i}><Person x={x} y={y} s={s} sit {...K(i)} mood={mood} look={look} seed={i} arms={{r:[-40,-60],l:[40,60]}}/><Desk x={x} y={y} s={s} w={190}/></g>);
+const Sit=(o)=>{const{f}=useSc();return <g><Person x={o.x??540} y={1530} s={H} sit {...o}/><Desk x={o.x??540} y={1530}/></g>};
+export const intro=()=>{const{f,p}=useSc();const w=Math.sin(f*.4)*14;return <Stage cam={[[0,...foc(540,1010,1)],[1,...foc(540,1060,1.35)]]}><BgStreet x={0} house/>{[0,1,2,3,4].map(i=><X.Spark key={i} x={300+i*120+rnd(i)*60} y={900+rnd(i+4)*300} r={26} ph={i*9}/>)}<Person x={540} y={GY+60} s={H*back(p/.1)} mood="grin" cheeks arms={{r:[-148+w,-14],l:[6,8]}} bob={-Math.abs(Math.sin(f*.12))*6}/></Stage>};
+export const classone=()=>{const{f,p}=useSc();return <Stage cam={[[0,...foc(540,1000,1)],[1,...foc(520,1180,1.55)]]}><BgClass/><Kids xs={[190,520,860]} mood="happy" look={[0,0]}/><rect x="500" y="860" width="80" height="100" fill="#fff" stroke="#3a3040" strokeWidth="4"/><text x="540" y="940" textAnchor="middle" fontSize="80" fontWeight="900" fontFamily="Arial Black,Arial" fill={C.red}>1</text><Sit x={540} mood="grin" cheeks arms={{r:[-100+Math.sin(f*.3)*8,-80],l:[-30,-70]}} bob={Math.sin(f*.2)*3}/><X.Spark x={640} y={1050} ph={3}/></Stage>};
+const InBed=({up,p,wake})=>{const lying=p<up;const q=clamp((p-up)/.2);return <><ellipse cx="700" cy="1300" rx="110" ry="30" fill="#f4eede" stroke="#3a3040" strokeWidth="4" opacity={lying?1:0}/>{lying?<Person x={1010} y={1300} s={1.25} tilt={-88} mood="content" bag={false} bob={Math.sin(p*60)*1.5}/>:<Person x={700} y={1446} s={1.5} sit bag={false} mood={wake||'sleepy'} mouth={q<.7?'wail':undefined} arms={{r:[-168*(1-q*.6),-6],l:[168*(1-q*.6),6]}} sq={1+Math.sin(q*9)*.03*(1-q)}/>}<Blanket y={1360}/></>};
+export const wake=()=>{const{f,p,ev}=useSc();const u=ev.up,ring=p<u;return <Stage shake={ring?2.5:0} cam={[[0,...foc(560,1150,1)],[u-.02,...foc(600,1150,1)],[u+.06,...foc(680,1200,1.5)],[1,...foc(660,1150,1.2)]]}><BgHome day={eo(p*2)}/>
+<g><rect x="478" y="1190" width="74" height="50" fill="none"/><Clock x={515} y={1170} r={36} h={7} m={0} ring={ring?1:0}/></g>{ring&&<X.Ring x={515} y={1170} loop={30} n={2} max={150} col={C.red} w={7}/>}<InBed up={u} p={p}/>{ring&&<X.Zzz x={640} y={1190} s={.9}/>}{!ring&&<X.Star x={880} y={1090} r={70} t={clamp((p-u-.03)/.06)} rot={f*2}/>}</Stage>};
+export const toilet=()=>{const{f,p,ev}=useSc();const done=p>ev.plop;return <Stage cam={[[0,...foc(560,1180,1.05)],[1,...foc(560,1160,1.35)]]}><BgBath/><Person x={560} y={1366} s={1.5} sit bag={false} mood={done?'content':'strain'} legs={{r:[-90,90+Math.sin(f*.25)*14],l:[-90,90-Math.sin(f*.25)*14]}} arms={{r:[-20,-10],l:[20,10]}} cheeks sweat={done?0:2}/>{done&&<><X.Ring x={560} y={1330} t0={ev.plop*(useSc().frames)} n={2} max={200} col={C.blue} w={6}/><X.Spark x={720} y={1060} ph={0}/><X.Spark x={400} y={1100} ph={20}/></>}</Stage>};
+export const walk=()=>{const{f,p}=useSc();const ph=f*.28;return <Stage cam={[[0,...foc(540,1050,1)],[1,...foc(600,1100,1.2)]]}><BgStreet x={f*6}/><Bus x={lerp(1750,1020,eo(p))} s={.85} wheel={f*3}/><Person x={540} y={GY+30} s={H} mood="happy" ph={ph} lamp={26} bend={20} aamp={20} elbow={14} bob={-Math.abs(Math.sin(ph))*8}/></Stage>};
+const InBed2=InBed;
+export const late=()=>{const{f,p,ev}=useSc();const w=ev.wake,ck=ev.clk,ring=true;const sh=p>w&&p<w+.06?10:0;
+return <Stage shake={sh+(p<w?1.5:0)} dark={p>ck?.2:0} cam={[[0,...foc(580,1150,1)],[w-.02,...foc(600,1160,1)],[w,...foc(690,1130,1.9)],[ck-.04,...foc(690,1130,1.9)],[ck,...foc(515,1170,3.6)],[1,...foc(515,1170,3.9)]]}><BgHome day={1}/>
+<Clock x={515} y={1170} r={36} h={p>ck?8:7} m={p>ck?40:f*40%60} ring={1}/><X.Ring x={515} y={1170} loop={30} n={2} max={150} col={C.red} w={7}/><InBed up={w} p={p} wake="shock"/>{p<w&&<X.Zzz x={640} y={1190} s={.9}/>}{p>=w&&<><X.Burst cx={690} cy={1130} r0={230} r1={900} op={.5}/><X.Star x={900} y={1020} r={80} t={clamp((p-w)/.05)} rot={f*2}/><X.Sweat x={650} y={1060} n={3}/></>}</Stage>};
+const ItemSwirl=({x,y,r=150})=>{const{f}=useSc();return <g>{[['#f6f1e4',50,60],['#2b3a5c',50,70],['#b6503c',60,60],['#c99770',30,30],['#1c1a24',40,24]].map((it,i)=>{const a=f*.35+i*1.256;return <rect key={i} x={x+Math.cos(a)*r*1.1-it[1]/2} y={y+Math.sin(a)*r*.55-it[2]/2} width={it[1]} height={it[2]} rx="8" fill={it[0]} stroke={C.ink} strokeWidth="4" transform={`rotate(${f*9+i*70} ${x+Math.cos(a)*r*1.1} ${y+Math.sin(a)*r*.55})`}/>})}</g>};
+export const rush=()=>{const{f,p,ev}=useSc();const out=eo((p-ev.out)/.12),fg=p>ev.forget,ph=f*.8;
+return <Stage cam={[[0,...foc(540,1100,1)],[.7,...foc(520,1100,1.08)],[1,...foc(520,1100,1)]]}><BgHome day={1}/>{p<ev.out+.12&&<><X.Speed n={10} op={.4}/><X.Puff x={470} y={1420} t0={0} r={90}/><Person x={lerp(480,1500,out)} y={GY+40} s={H} mood="panic" ph={ph} lamp={42} bend={70} aamp={48} elbow={70} lean={-10} bob={-Math.abs(Math.sin(ph))*12} sweat={3}/>{p<ev.forget&&<ItemSwirl x={480} y={1180}/>}</>}
+<X.Bubble x={620} y={760} t={clamp((p-ev.forget)/.05)-clamp((p-ev.pop)/.03)*1} tail={[-120,260]}><Toilet x={0} y={20} s={1.4}/></X.Bubble>{p>ev.pop&&<X.Drops x={620} y={760} t0={ev.pop*useSc().frames} col="#fff"/>}</Stage>};
+export const street=()=>{const{f,p,ev}=useSc();const sF=ev.stop*useSc().frames,sc=Math.min(f,sF)*14+(f>sF?0:0),bx=2204-sc,ph=f*.5,run=f<sF?1:.6;const hx=f<sF?540:lerp(540,880,eio((p-ev.stop)/(ev.board-ev.stop)));const j=eo((p-ev.board)/.08);
+return <Stage cam={[[0,...foc(540,1100,1)],[ev.stop,...foc(620,1100,1.05)],[1,...foc(760,1100,1.15)]]}><BgStreet x={sc}/><X.Speed n={12} op={f<sF?.45:0}/>{p<ev.board+.03&&<Person x={hx} y={GY+30-Math.sin(j*PI)*200} s={H} mood="panic" ph={ph} lamp={40*run} bend={65*run} aamp={44*run} elbow={65*run} lean={-9} bob={-Math.abs(Math.sin(ph))*10} sweat={2}/>}<Bus x={bx} s={.85} wheel={0}/></Stage>};
+export const bus=()=>{const{f,p,ev}=useSc();const a=ev.arrive,sp=1-eo((p-a+.1)/.2);const sc=f*20*(p<a?1:Math.max(0,1-(p-a)/.12));const sq=p>a&&p<a+.12?1-Math.sin((p-a)/.12*PI)*.06:1;
+const face=<g><Person x={0} y={0} s={1} bag={false} mood="happy" shadow={false} cheeks/></g>;
+return <Stage shake={p<a?1.4:0} cam={[[0,...foc(540,1130,1)],[1,...foc(540,1130,1.2)]]}><BgStreet x={sc}/><SchoolFront x={lerp(1250,0,eo((p-.5)/.4))}/><rect y="1450" width="1080" height="470" fill="#6e6f75" opacity="0"/><g transform={`translate(0 ${Math.sin(f*.9)*(p<a?3:0)})`}><Bus x={540+(p>a?0:0)} s={1.15*1} wheel={f*18*(p<a?1:0)} faces={[null,null,<g transform="translate(-304 -147) scale(.42)" key="h"><Person x={168*0+0} y={0} s={1} bag={false} mood="happy" shadow={false} cheeks/></g>,null,<g key="k" transform="translate(144 -147) scale(.42)"><Person x={0} y={0} s={1} bag={false} {...K(1)} mood="laugh" shadow={false}/></g>]}/></g>{p>a&&<X.Puff x={300} y={1450} t0={a*useSc().frames} r={70}/>}</Stage>};
+export const fine=()=>{const{f,p}=useSc();const aw=p>.92;return <Stage cam={[[0,...foc(540,1040,1)],[1,...foc(540,1190,1.45)]]}><BgClass/><Kids xs={[190,860]} mood="happy" look={[0,0]}/><Sit mood={aw?'awkward':'grin'} cheeks arms={{r:[-125,-40+Math.sin(f*.3)*8],l:[-30,-70]}} sweat={aw?1:0}/><X.Spark x={700} y={1060} ph={0}/><X.Spark x={380} y={1100} ph={25}/></Stage>};
+const Tiffin=({x,y})=><g stroke="#3a3040" strokeWidth="4"><rect x={x-60} y={y-40} width="120" height="40" rx="8" fill="#9bb3c2"/><path d={`M${x-50} ${y-40} q50 -50 100 0Z`} fill="#fff"/><circle cx={x+28} cy={y-46} r="14" fill="#f4d35e"/></g>;
+export const lunch=()=>{const{f,p,ev}=useSc();const l=p>ev.lit;return <Stage cam={[[0,...foc(540,1160,1.3)],[ev.lit-.01,...foc(560,1200,1.45)],[ev.lit,...foc(540,1020,1)],[1,...foc(560,1150,1.35)]]}><BgClass/>{!l?<><Kids xs={[180,880]} mood="laugh"/><Sit mood="grin" mouth={Math.floor(f/10)%2?'o':'grin'} cheeks arms={{r:[-70,-110],l:[-30,-70]}}/><Tiffin x={560} y={1345}/></>:<><Kids xs={[160,420,860]} mood="sleepy" look={[1,0]}/><Person x={780} y={1490} s={1.75} {...TEACH} mood="happy" arms={{r:[-150+Math.sin(f*.5)*10,-30],l:[10,10]}} lean={-4}/><Sit x={560} mood="happy" look={[1,-.3]}/></>}</Stage>};
+export const urge=()=>{const{f,p,ev}=useSc();const h=p>ev.hit,q=clamp((p-ev.hit)/.04);const t0=ev.hit*useSc().frames;
+return <Stage shake={h?6:0} cam={[[0,...foc(540,1040,1)],[ev.hit,...foc(540,1060,1)],[ev.hit+.05,...foc(540,1140,1.9)],[1,...foc(540,1200,2.3)]]} tint={h?['#c0392b',.14+Math.sin(f*.6)*.06]:null}><BgClass/><Kids xs={[190,880]} mood="happy"/>{h&&<X.Burst cx={540} cy={1180} r0={300} r1={1100} col="#fff" op={.45}/>}<Sit mood={h?'shock':'grin'} sweat={h?3:0} arms={h?{r:[-5,105],l:[5,-105]}:undefined} sq={h?1-Math.sin(q*3)*.05:1}/>{h&&<><X.Ring x={540} y={1330} t0={t0} n={3} gap={7} col={C.red} max={380}/><X.Star x={720} y={1000} r={110} t={q} rot={-10} col={C.red}/><X.Gurgle x={540} y={1330}/></>}</Stage>};
+export const sweat=()=>{const{f,p}=useSc();const lx=Math.sin(f*.22),ly=Math.cos(f*.17)*.4;return <Stage shake={2} dark={.15} cam={[[0,...foc(540,1210,2.6)],[1,...foc(540,1210,3.3)]]} tint={['#1d2740',.25]}><BgClass fan={false}/><Sit mood={p<.5?'panic':'worry'} look={[lx,ly]} sweat={7} htilt={Math.sin(f*.3)*2} cheeks/></Stage>};
+export const hold=()=>{const{f,p,ev}=useSc();const b=p<ev.clench,g=clamp(p*1.4);const sk=mix(C.skin,'#a9b06c',g*.8);
+return <Stage shake={b?1.5:2.5} cam={[[0,...foc(540,1370,2.5)],[ev.clench-.02,...foc(540,1370,2.5)],[ev.clench+.1,...foc(560,1180,1.5)],[1,...foc(560,1200,1.9)]]} tint={['#7f9a3c',g*.12]}><BgClass fan={false}/><Kids xs={[170,880]} mood="worry" look={[1,0]}/><g transform={`translate(${jit(f,b?0:2.5)} ${jit(f,b?0:2.5,3)})`}><Sit skin={sk} mood={b?'worry':'strain'} sweat={5} arms={{r:[-5,105],l:[5,-105]}} tilt={Math.sin(f*.5)*(b?1:2.5)} hy={b?0:-4}/></g>{b&&<X.Gurgle x={540} y={1350} s={1.4} n={3}/>}{p>ev.squirm&&<X.Marks x={540} y={1180} r={170} t={1}/>}<X.Ring x={540} y={1370} loop={50} n={2} max={260} col="#8a4b2a" w={8}/></Stage>};
+export const forbidden=()=>{const{f,p,ev}=useSc();const bt=clamp((p-ev.bub)/.06),st=clamp((p-ev.ban)/.05);return <Stage shake={p>ev.ban&&p<ev.ban+.05?8:0} dark={.1} cam={[[0,...foc(540,1100,1)],[1,...foc(600,950,1.25)]]} tint={['#1d2740',.2]}><BgClass fan={false}/><Sit x={330} mood="worry" look={[.8,-1]} sweat={2} cheeks/><X.Bubble x={700} y={640} w={560} h={440} t={bt} tail={[-250,420]}><Toilet x={-80} y={50} s={1.4}/><g transform="translate(150 70) scale(.75)"><Person x={0} y={140} s={1} {...TEACH} mood="angry" arms={{r:[-140,-20],l:[10,10]}} shadow={false}/></g>{st>0&&<g transform={`scale(${back(st)})`}><circle r="150" fill="none" stroke={C.red} strokeWidth="26" opacity=".95"/><line x1="-106" y1="-106" x2="106" y2="106" stroke={C.red} strokeWidth="26" strokeLinecap="round"/></g>}</X.Bubble></Stage>};
+export const cant=()=>{const{f,p,ev}=useSc();const c=p>ev.cant;const ct=clamp((p-ev.cant)/.04);const fa=ev.frz*useSc().frames;
+return <Stage shake={c?3:0} dark={c?.3:0} cam={[[0,...foc(540,1100,1)],[ev.cant-.03,...foc(540,1150,1.3)],[ev.cant+.03,...foc(540,1130,3)],[1,...foc(540,1130,3.6)]]} tint={c?['#10162a',.3]:null}><Freeze frame={Math.min(f,Math.floor(fa))}><BgClass fan={false}/><Sit x={400} mood={c?(p>ev.cant+.04?'panic':'strain'):'strain'} sweat={4} htilt={c?jit(f,3):0} arms={{r:[-5,105],l:[5,-105]}}/><X.Bubble x={730} y={650} t={clamp((p-ev.home)/.06)-clamp((p-ev.cant+.04)/.03)} w={500} h={400} tail={[-260,330]}><g><circle cy="-10" r="130" fill="#fff6b0" opacity=".7"/><Toilet x={0} y={40} s={1.3}/><ellipse cy="-130" rx="60" ry="14" fill="none" stroke={C.gold} strokeWidth="10"/></g></X.Bubble></Freeze>{c&&<polyline points="540,0 500,300 580,560 480,860 590,1180 470,1500 560,1920" fill="none" stroke="#fff" strokeWidth={10*ct} opacity={ct}/>}</Stage>};
+export const dash=()=>{const{f,p,ev}=useSc();const F=useSc().frames,aF=ev.acc*F;const inC=p<ev.corr;const sc=f*24;const post=f>aF;const ph=Math.min(f,aF)*.75;const q=clamp((f-aF)/20);
+const dx=lerp(540,1250,eo((p-ev.go)/(ev.corr-ev.go)));
+return <Stage shake={f>=aF&&f<aF+14?10:0} cam={inC?[[0,...foc(540,1120,1)],[ev.corr,...foc(640,1120,1.05)]]:[[ev.corr,...foc(540,1100,1)],[ev.acc-.01,...foc(540,1100,1.1)],[ev.acc,...foc(540,1030,2.1)],[1,...foc(540,1060,2.4)]]} flash={f>=aF&&f<aF+3?.8:0}>
+{inC?<><BgClass/><Person x={880} y={1490} s={1.75} {...TEACH} mood="shock" arms={{r:[-120,-40],l:[120,40]}}/><g transform={`rotate(${eo((p-ev.go)/.06)*-70} 760 1530)`}><Desk x={540} y={1530}/></g>{Array.from({length:6},(_,i)=><rect key={i} x={560+i*60+f*(6+i)} y={800+rnd(i)*300-f*3} width="50" height="64" fill="#fff" stroke="#999" strokeWidth="2" transform={`rotate(${f*(4+i)} ${600+i*60} 900)`}/>)}<Person x={dx} y={GY+60-Math.sin(clamp((p-ev.go)/.1)*PI)*140} s={H} mood="panic" ph={f*.7} lamp={40} bend={60} aamp={40} elbow={60} lean={-12} sweat={2}/></>
+:<><BgCorr x={post?sc*0+Math.min(sc,aF*24):sc}/><X.Speed n={14} op={post?0:.5} sp={90}/><Hold a={Math.floor(aF)} n={14}><Person x={540} y={GY+50} s={H} mood={post?(q>.5?'defeat':'shock'):'panic'} ph={ph} lamp={post?0:46} bend={post?0:75} aamp={post?0:50} elbow={post?0:75} lean={post?0:-14} sq={post?1-Math.sin(clamp(q*3)*PI)*.1:1} sweat={3} mess={post?q*.55:0} bob={post?0:-Math.abs(Math.sin(ph))*14}/>{post&&<><X.Puddle x={540} y={GY+56} w={240} t={q}/><X.Stink x={600} y={1000} s={1.2}/><X.Star x={720} y={1060} r={90} t={clamp((f-aF)/6)} col={C.red}/></>}</Hold></>}</Stage>};
+const Glass=({x,y})=><g transform={`translate(${x} ${y})`} stroke={C.ink} strokeWidth="6" strokeLinejoin="round"><path d="M-50 -90 L50 -90 L36 60 L-36 60Z" fill="#dff2fb" opacity=".95"/><path d="M-44 -40 L44 -40 L36 60 L-36 60Z" fill="#8fd3ff"/></g>;
+export const watery=()=>{const{f,p,ev}=useSc();const A=p<ev.water;const pt=clamp((p-ev.pool)/.3);
+return <Stage filter={A?'sepia(.85) contrast(1.05)':undefined} cam={A?[[0,...foc(560,1180,1.1)],[ev.water,...foc(560,1170,1.5)]]:[[ev.water,...foc(540,1100,1)],[1,...foc(540,1400,2)]]}>
+{A?<><BgBath/>{Array.from({length:5},(_,i)=>p>.04+i*.07?<g key={i}><ellipse cx={800+(i%2)*60} cy={1440-i*0} rx="34" ry="12" fill="#f4f1e6" stroke={C.ink} strokeWidth="4" transform={`translate(0 ${-i*38})`}/></g>:null)}<Person x={560} y={1366} s={1.5} sit bag={false} mood="defeat" legs={{r:[-90,90],l:[-90,90]}} arms={{r:[-10,-10],l:[10,10]}} sweat={4} htilt={Math.sin(f*.1)*3}/></>
+:<><BgCorr x={0}/><Person x={540} y={GY+50} s={H} mood="worry" sweat={3} mess={.7} arms={{r:[-12,-10],l:[12,10]}}/><X.Puddle x={540} y={GY+56} w={lerp(260,820,pt)} t={1}/>{[0,1,2].map(i=><X.Ring key={i} x={540+(i-1)*140} y={GY+56} loop={60} n={1} max={120} col="#fff3b0" w={5}/>)}<X.Bubble x={800} y={700} t={clamp((p-ev.water)/.06)} w={340} h={300} tail={[-200,260]}><Glass x={0} y={10}/></X.Bubble><X.Stink x={460} y={1100} s={1.2}/></>}</Stage>};
+export const corridor=()=>{const{f,p}=useSc();const sx=lerp(0,1100,eio(p)),hx=1560;
+return <Stage cam={[[0,...foc(540,1080,1)],[.5,...foc(540,1080,1)],[1,...foc(540,1300,1.5)]]}><BgCorr x={sx}/><L x={sx}>{[0,1].map(k=><g key={k} transform={`translate(${k*540} 0)`}><Win id={`cw${k}`} x={80} y={600} w={180} h={200}><Person x={170} y={900} s={.55} {...K(k+1)} mood={k?'shock':'worry'} look={[1,.5]} arms={{r:[-150,-110],l:[10,10]}}/></Win></g>)}</L>
+{Array.from({length:10},(_,i)=>{const wx=i*160+120,t=clamp(p*1.5-i*.07)*1;return <X.Puddle key={i} x={wx-sx} y={GY+30+((i*37)%90)} w={150+rnd(i)*160} t={t}/>})}
+{Array.from({length:8},(_,i)=><X.Fly key={i} cx={(i*190+150)-sx} cy={1380} r={50+i*4} sd={i}/>)}<Person x={hx-sx} y={GY+50} s={H} mood="worry" mess={.8} sweat={2}/>{[0,1,2,3].map(i=><X.Stink key={i} x={(i*380+100)-sx} y={1380} s={1.2}/>)}</Stage>};
+export const slip=()=>{const{f,p,ev}=useSc();const F=useSc().frames,sF=ev.step*F;const q=v=>clamp((p-v));
+const r=kf(p,[[ev.slip,0],[ev.slip+.07,-40],[ev.slip+.14,-75],[ev.land,-96]],eio);const hy=kf(p,[[ev.slip,1300],[ev.slip+.09,1160],[ev.land,1400]],eio);const hx=kf(p,[[0,160],[ev.step,620],[ev.slip,640],[ev.land,860]],eio);
+const air=p>ev.slip&&p<ev.land,ph=Math.min(f,sF)*.12;const L0=p<ev.slip;const lt=clamp((p-ev.land)/.04);
+return <Stage shake={p>=ev.land&&p<ev.land+.05?14:0} cam={[[0,...foc(400,1350,1.5)],[ev.step,...foc(640,1380,2.0)],[ev.slip,...foc(640,1350,1.8)],[ev.land,...foc(760,1250,1.1)],[1,...foc(760,1250,1.0)]]}><BgCorr x={0}/><g transform={`translate(0 0)`}><path d={`M640 1440 Q${hx} 1470 ${hx+30} 1465`} stroke={C.poo} strokeWidth={22*clamp((p-ev.land)/.08)} fill="none" strokeLinecap="round" opacity=".9"/></g><ellipse cx="700" cy="1470" rx="34" ry="12" fill={C.poo} stroke={C.pooD} strokeWidth="4"/>
+<Hold a={Math.floor(sF)} n={10}><g transform={`translate(${hx} ${L0?1450-147:hy}) rotate(${L0?0:r})`}><Person x={0} y={147} s={H} mood={p<ev.step?'worry':(air?'shock':p<ev.land?'shock':'defeat')} ph={ph} lamp={p<ev.slip?14:0} bend={p<ev.slip?10:0} aamp={p<ev.slip?10:0} arms={air?{r:[-165,-25],l:[165,25]}:undefined} legs={air?{r:[-30,20],l:[-60,10]}:undefined} sweat={p<ev.slip?3:0} mess={p>ev.land?.9:.55} shadow={!air}/></g></Hold>
+{p>ev.land&&<><X.Star x={760} y={1300} r={130} t={clamp((p-ev.land)/.04)} col={C.gold}/><X.Puff x={760} y={1450} t0={ev.land*F} r={110}/></>}{p>ev.step&&p<ev.step+.05&&<X.Drops x={700} y={1450} t0={ev.step*F} col={C.poo} sp={9}/>}</Stage>};
+export const covered=()=>{const{f,p,ev}=useSc();const bl=p>.45&&p<.5;return <Stage dark={.2} tint={['#1d2740',.18]} cam={[[0,...foc(540,1320,1.7)],[1,...foc(540,1180,1.05)]]}><BgCorr x={0}/><X.Puddle x={560} y={GY+70} w={760}/><Person x={540} y={GY+44*H+4} s={H} mood={p<ev.fly?'defeat':'sleepy'} mess={1} legs={{r:[-90,0],l:[-80,0]}} arms={{r:[-20,-30],l:[20,30]}} sit look={[Math.sin(f*.05)*.5,.4]} sweat={0}/><X.Fly cx={540} cy={1110} r={p>ev.fly?10:150-p*60} sd={2}/><X.Fly cx={680} cy={1200} r={70} sd={5} s={.9}/><X.Stink x={440} y={1150} s={1.3}/><X.Stink x={660} y={1150} s={1.3}/><X.Drops x={540} y={1250} t0={30} n={3} sp={1}/></Stage>};
+const Bucket=({x,y})=><g transform={`translate(${x} ${y})`} stroke={C.ink} strokeWidth="6" strokeLinejoin="round"><path d="M-40 0 L40 0 L30 60 L-30 60Z" fill="#4a86b8"/><ellipse rx="40" ry="10" fill="#8fd3ff"/></g>;
+export const cleaner=()=>{const{f,p,ev}=useSc();const F=useSc().frames,w=p>ev.wash,sendp=p>ev.send;const cx=lerp(1400,780,eo(p/.12));const stand=p>.45;const mess=p<ev.wash?1:lerp(1,0,clamp((p-ev.wash)/.05));const flash=f>=ev.wash*F&&f<ev.wash*F+3?.7:0;
+return <Stage flash={flash} shake={f>=ev.wash*F&&f<ev.wash*F+10?8:0} cam={[[0,...foc(640,1150,1.1)],[ev.wash,...foc(640,1150,1.2)],[1,...foc(600,1180,1.4)]]}><BgCorr x={0}/><Person x={560} y={stand?GY+50:GY+44*H+4} s={H} outfit={sendp?'towel':'uniform'} bag={false} sit={!stand} legs={stand?undefined:{r:[-90,0],l:[-80,0]}} mood={p<ev.wash?'defeat':(p<ev.send?'shock':'defeat')} mess={sendp?0:mess} arms={{r:[-12,-10],l:[12,10]}}/><Person x={cx} y={GY+50} s={1.7} flip hair="bun" outfit="saree" top="#9b3d4a" skin="#b98059" hc={C.ink} bag={false} mood={sendp?'happy':'worry'} ph={p<.12?f*.2:0} lamp={p<.12?22:0} arms={{r:[-70,-80+(w&&p<ev.wash+.05?-40:0)],l:[sendp?-130:12,sendp?-30:10]}} />{!w&&<Bucket x={cx-80} y={GY-90}/>}{w&&<><X.Drops x={600} y={1200} t0={ev.wash*F} n={11} sp={22}/><X.Puff x={560} y={1250} t0={ev.wash*F} col="#dff2fb" r={160}/></>}{p>ev.send&&<X.Spark x={560} y={1050} ph={0}/>}</Stage>};
+export const towelwalk=()=>{const{f,p,ev}=useSc();const ph=f*.1,sx=f*3.2;const lg=p>ev.laugh;
+return <Stage dark={.25} cam={[[0,...foc(540,1100,1)],[ev.zoom,...foc(540,1100,1.1)],[1,...foc(540,1010,2.6)]]} post={<rect width="1080" height="1920" fill="url(#spot)"/>}><BgCorr x={sx}/><L x={sx}>{[0,1].map(k=><g key={k} transform={`translate(${k*540} 0)`}><Win id={`tw${k}`} x={360} y={630} w={170} h={230}><Person x={445} y={940} s={.6} {...K(k+2)} mood={lg?'laugh':'shock'} seed={k} arms={{r:[-100,-10],l:[10,10]}}/></Win><Win id={`tx${k}`} x={80} y={630} w={170} h={230}><Person x={165} y={940} s={.6} {...K(k)} mood={lg?'laugh':'worry'} seed={k+3} arms={{r:[-110,-10],l:[10,10]}} tilt={lg?jit(f,4,k):0}/></Win></g>)}</L><Person x={540} y={GY+40} s={H} outfit="towel" bag={false} mood="defeat" ph={ph} lamp={16} bend={12} aamp={6} elbow={4} bob={-Math.abs(Math.sin(ph))*5} look={[0,.5]} cheeks/></Stage>};
+export const sink=()=>{const{f,p,ev}=useSc();const F=useSc().frames;const h=clamp((p-ev.hole)/.1),sk=eio((p-ev.hole-.06)/(ev.gone-ev.hole-.06)),gone=p>ev.gone,cl=clamp((p-ev.gone)/.08);
+return <Stage cam={[[0,...foc(540,1050,1.7)],[ev.hole,...foc(540,1150,1.3)],[1,...foc(540,1350,1.4)]]} dark={.1}><BgCorr x={0}/><ellipse cx="540" cy="1480" rx={190*h*(1-cl)} ry={44*h*(1-cl)} fill="#1a1520" stroke="#3a3040" strokeWidth="5"/><clipPath id="skclip"><rect x="0" y="0" width="1080" height="1482"/></clipPath><g clipPath="url(#skclip)"><Person x={540} y={GY+40+sk*330} s={H} outfit="towel" bag={false} mood={p<ev.oath?'cry':(p<ev.hole?'cry':'defeat')} arms={p<ev.hole?{r:[-5,150],l:[10,10]}:undefined} sweat={p<ev.hole?2:0} cheeks/></g>{gone&&<X.Puff x={540} y={1470} t0={ev.gone*F} r={90}/>}{p>ev.hole&&p<ev.gone&&<X.Ring x={540} y={1478} loop={30} n={2} max={200} col="#3a3040" w={8}/>}</Stage>};
+export const nick=()=>{const{f,p,ev}=useSc();const F=useSc().frames,fz=ev.frz*F;const pt=p>ev.point,pop=clamp((p-ev.point)/.05);const fade=clamp((p-ev.fade)/(1-ev.fade));
+return <Stage cam={[[0,...foc(540,1100,1)],[ev.frz-.02,...foc(540,1100,1.1)],[ev.frz,...foc(540,1080,2.3)],[1,...foc(540,1060,2.5)]]} post={<rect width="1080" height="1920" fill="#000" opacity={fade}/>}><Freeze frame={Math.min(f,Math.floor(fz))}><BgSchool/>{[[170,1,0],[340,0,1],[760,3,2],[920,2,3]].map(([x,k,i])=><Person key={i} x={x} y={GY+70+i%2*30} s={1.5} {...K(k)} bag={false} flip={x>540} mood={pt?'laugh':'happy'} seed={i} tilt={pt?jit(f,3,i):0} arms={pt?(x<540?{r:[-90-pop*0,-5],l:[10,10]}:{l:[90,5],r:[-10,-10]}):undefined}/>)}<Person x={540} y={GY+60} s={H*1.12} mood="awkward" sweat={3} cheeks arms={{r:[-12,-10],l:[12,10]}}/>{[0,1,2,3].map(i=><X.Fly key={i} cx={540} cy={1080} r={150+i*20} sd={i}/>)}<X.Stink x={440} y={1020} s={1.3}/><X.Stink x={650} y={1020} s={1.3}/>{pt&&<X.Star x={300} y={800} r={70} t={pop} col={C.gold}/>}</Freeze></Stage>};
+'''
+FILES["Video.jsx"] = r'''
+import React from 'react';
+import {Sequence,AbsoluteFill} from 'remotion';
+import TL from './timeline.json';
+import {ScCtx} from './lib';
+import * as S from './scenes';
+export const Video=()=><AbsoluteFill style={{background:'#000'}}>{TL.scenes.map(sc=>{const Comp=S[sc.id];return <Sequence key={sc.id} from={sc.start} durationInFrames={sc.frames}><ScCtx.Provider value={sc}><Comp/></ScCtx.Provider></Sequence>})}</AbsoluteFill>;
+'''
+FILES["Root.jsx"] = r'''
+import React from 'react';
+import {Composition} from 'remotion';
+import {Video} from './Video';
+import TL from './timeline.json';
+export const Root=()=><Composition id="Harun" component={Video} durationInFrames={TL.totalFrames} fps={60} width={1080} height={1920}/>;
+'''
+FILES["index.jsx"] = r'''
+import {registerRoot} from 'remotion';
 import {Root} from './Root';
 registerRoot(Root);
 '''
-FILES["src/Root.tsx"] = r'''import React from 'react';
-import {Composition} from 'remotion';
-import {Main} from './Main';
-import {A} from './lib';
-export const Root: React.FC = () => (
-  <Composition id="Main" component={Main} durationInFrames={A.frames} fps={60} width={1080} height={1920} />
-);
-'''
-FILES["src/lib.tsx"] = r'''import React from 'react';
-import data from './analysis.json';
 
-export const A: any = data;
-export const FPS = 60;
-export type P = [number, number];
-export const clamp = (v: number, a = 0, b = 1) => Math.min(b, Math.max(a, v));
-export const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
-export const ease = (t: number) => { t = clamp(t); return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2; };
-export const hash = (n: number) => { const s = Math.sin(n * 127.1 + 311.7) * 43758.5453; return s - Math.floor(s); };
-export const noise = (x: number, seed = 0) => { const i = Math.floor(x), f = x - i, u = f * f * (3 - 2 * f); return lerp(hash(i + seed * 17.3), hash(i + 1 + seed * 17.3), u) * 2 - 1; };
+# ------------------------------------------------------------------ helpers
+T0 = time.time()
+def say(msg): print(msg, flush=True)
+def step(n, tot, msg): say(f"\n[{n}/{tot}] {msg}   (elapsed {fmt(time.time()-T0)})")
+def fmt(s): s=int(s); return f"{s//3600:d}:{s%3600//60:02d}:{s%60:02d}"
+def bar(frac, w=30): k=int(max(0,min(1,frac))*w); return "["+"#"*k+"-"*(w-k)+f"] {frac*100:5.1f}%"
+def run(cmd, cwd=None, quiet=True):
+    r = subprocess.run(cmd, cwd=cwd, capture_output=quiet, text=True, encoding="utf-8", errors="replace")
+    if r.returncode: sys.exit(f"\nCommand failed: {' '.join(map(str,cmd))}\n{(r.stderr or '')[-1500:]}{(r.stdout or '')[-800:]}")
+    return r.stdout or ""
+def need(exe):
+    p = shutil.which(exe)
+    if not p: sys.exit(f"'{exe}' not found on PATH. Install it first (Node.js 18+ / FFmpeg).")
+    return p
+def probe_dur(path):
+    return float(run(["ffprobe","-v","error","-show_entries","format=duration","-of","default=nw=1:nk=1",path]).strip())
 
-// palette: deep navy, muted brown, pale yellow, desaturated skin
-export const C = {
-  ink: '#05080f', n0: '#050914', n1: '#0b1530', n2: '#14264d', n3: '#22406f',
-  b0: '#241911', b1: '#43301f', b2: '#6a4d36', b3: '#8c6d4c',
-  yel: '#f2e3a0', yel2: '#cdb870', skin: '#b7a091', skinSh: '#8b766b', skinDk: '#5f504d',
-  hair: '#15121a', hood: '#26365a', hoodDk: '#18233d', white: '#d9d3c2',
-};
+# ------------------------------------------------------------------ timeline (single source of truth)
+def build_timeline(audio):
+    D = probe_dur(audio); k = D/REF_DUR
+    if abs(k-1) > .002: say(f"   note: audio is {D:.2f}s (reference {REF_DUR:.2f}s) -> scene times rescaled x{k:.4f}")
+    total = int(math.ceil(D*FPS)); scenes=[]; a=0.0
+    for i,(sid,b,mu,ev,sfx) in enumerate(SCN):
+        b2=b*k; s=round(a*FPS); e=total if i==len(SCN)-1 else round(b2*FPS)
+        scenes.append(dict(id=sid,a=a,b=b2,start=s,frames=e-s,mu=mu,ev=ev,sfx=[list(x) for x in sfx])); a=b2
+    return dict(fps=FPS,duration=D,totalFrames=total,scenes=scenes)
 
-const EV: Record<string, any[]> = {};
-for (const e of A.events) { (EV[e.type] = EV[e.type] || []).push(e); }
+# ------------------------------------------------------------------ SFX / music synthesis (numpy only)
+RNG = np.random.default_rng(7)
+def N(d): return max(1,int(d*SR))
+def tt(d): return np.arange(N(d))/SR
+def dec(d,k=8,att=.004): t=tt(d); return np.exp(-k*t/d)*np.minimum(1,t/att)
+def bp(x,lo,hi):
+    X=np.fft.rfft(x); fr=np.fft.rfftfreq(len(x),1/SR); X[(fr<lo)|(fr>hi)]=0; return np.fft.irfft(X,len(x))
+def nz(d): return RNG.standard_normal(N(d))
+def gl(f0,f1,d,w='sin',c=1.):
+    t=tt(d); f=f0+(f1-f0)*(t/d)**c; p=2*np.pi*np.cumsum(f)/SR
+    return np.sin(p) if w=='sin' else (2*((p/(2*np.pi))%1)-1 if w=='saw' else np.sign(np.sin(p)))
+def ov(*a):
+    n=max(len(x) for x in a); o=np.zeros(n)
+    for x in a: o[:len(x)]+=x
+    return o
+def at(arr,t,x): i=N(t); arr[i:i+len(x)]+=x[:max(0,len(arr)-i)]
+def sw(d): return np.sin(np.pi*np.clip(tt(d)/d,0,1))
+def smooth(d,w=3000): return np.convolve(RNG.random(N(d)),np.ones(w)/w,'same')
+def S_birds(d):
+    o=np.zeros(N(d)+N(.2))
+    for _ in range(max(2,int(d*3))):
+        f=RNG.uniform(2800,4600); at(o,RNG.uniform(0,max(.01,d-.1)),gl(f,f*RNG.uniform(.8,1.3),.09)*dec(.09,5)*(1+.5*np.sin(2*np.pi*40*tt(.09))))
+    return o[:N(d)]*.5
+def S_bell(d):
+    o=np.zeros(N(1.9))
+    for s in (0,.5,1.0):
+        t=tt(.9); at(o,s,sum(a*np.sin(2*np.pi*880*m*t) for m,a in ((1,1),(2.76,.6),(5.4,.35),(8.9,.2)))*np.exp(-4*t))
+    return o*.5
+def S_alarm(d):
+    t=tt(d); g=(((t*8)%2)<1)&((t%1.0)<.62); return (np.sin(2*np.pi*2200*t)+.4*np.sin(2*np.pi*4400*t))*g*.5
+def S_murmur(d): return bp(nz(d),200,1500)*(.4+smooth(d,4000)*2)*np.minimum(1,tt(d)*4)
+def S_laugh(d):
+    t=tt(d); m=np.clip(np.sin(2*np.pi*6.5*t+3*np.sin(2*np.pi*.7*t)),0,1)**1.5; return bp(nz(d),300,3200)*(.25+m)*np.minimum(1,t*3)*np.minimum(1,(d-t)*3)
+def S_steps(d):
+    o=np.zeros(N(d)+N(.1)); t=0
+    while t<d: at(o,t,ov(bp(nz(.06),600,4500)*dec(.06,30)*RNG.uniform(.6,1),.6*gl(90,60,.08)*dec(.08,12))); t+=.17
+    return o[:N(d)]
+def S_horn(d):
+    o=np.zeros(N(.9))
+    for s in (0,.38): at(o,s,(gl(440,440,.25,'sq')+gl(554,554,.25,'sq'))*.3*dec(.25,2))
+    return o
+def S_snore(d):
+    t=tt(d); b=np.sin(np.pi*((t/1.25)%1))**2; return (bp(gl(62,62,d,'saw'),40,260)*1.2+bp(nz(d),80,500)*.5)*b
+def S_bus(d):
+    t=tt(d); return ov(.5*gl(55,55,d,'saw'),.25*gl(83,83,d,'saw'),bp(nz(d),40,500)*.6)*(1+.25*np.sin(2*np.pi*12*t))*np.minimum(1,t*5)*np.minimum(1,(d-t)*4)
+def S_gurgle(d):
+    t=tt(d); return (bp(nz(d),60,420)*smooth(d,2500)*9+.5*gl(95,55,d)*smooth(d,6000)*6)*np.minimum(1,t*10)*np.minimum(1,(d-t)*10)
+def S_heart(d):
+    o=np.zeros(N(d)+N(.5)); t=0
+    while t<d: at(o,t,gl(75,45,.14)*dec(.14,14)); at(o,t+.17,.6*gl(70,42,.14)*dec(.14,14)); t+=.62
+    return o[:N(d)]*1.2
+def S_chalk(d):
+    o=np.zeros(N(d)+N(.1)); t=0
+    while t<d: at(o,t,bp(nz(.07),3000,9000)*dec(.07,20)*.5); t+=RNG.uniform(.08,.16)
+    return o[:N(d)]
+def S_buzz(d):
+    t=tt(d); f=190+35*np.sin(2*np.pi*7*t)+20*smooth(d,5000)*10; p=2*np.pi*np.cumsum(f)/SR
+    return bp(2*((p/(2*np.pi))%1)-1,140,1800)*(.5+.5*np.sin(2*np.pi*3.1*t))*np.minimum(1,t*6)*np.minimum(1,(d-t)*6)*.7
+def S_sadtb(d):
+    o=np.zeros(N(3.0)); t=0
+    for f,l in ((233,.5),(220,.5),(208,.5),(196,1.3)):
+        n=gl(f,f*(.97 if l>1 else 1),l,'saw')*(1+(.06*np.sin(2*np.pi*5.5*tt(l)) if l>1 else 0))*np.minimum(1,tt(l)/.04)*np.minimum(1,(l-tt(l))/.12)
+        at(o,t,bp(n,80,1700)); t+=l+.02
+    return o*.6
+def S_sparkle(d):
+    o=np.zeros(N(.7))
+    for i,f in enumerate((1319,1568,1976,2637)): at(o,i*.06,np.sin(2*np.pi*f*tt(.35))*dec(.35,9)*.4)
+    return o
+def S_horn_(d): return S_horn(d)
+SND = {
+ 'pop':lambda d:.9*gl(700,180,.12)*dec(.12,28),
+ 'boing':lambda d:.8*gl(200,480,.55)*(1+.35*np.sin(2*np.pi*16*tt(.55)))*dec(.55,5),
+ 'bonk':lambda d:(.7*gl(520,260,.14)+.3*bp(nz(.14),800,3000))*dec(.14,22),
+ 'thud':lambda d:(gl(130,42,.35)+.35*bp(nz(.35),30,400))*dec(.35,9),
+ 'splat':lambda d:(.9*bp(nz(.4),150,2600)*(1+.6*np.sin(2*np.pi*34*tt(.4)))+.6*gl(260,70,.4))*dec(.4,7),
+ 'squish':lambda d:bp(nz(.3),200,1800)*dec(.3,10)*(1+.5*np.sin(2*np.pi*40*tt(.3))),
+ 'plop':lambda d:gl(420,110,.25)*dec(.25,12),
+ 'whoosh':lambda d:bp(nz(.5),300,5500)*sw(.5)**2,
+ 'drip':lambda d:.8*gl(1500,650,.09)*dec(.09,45),
+ 'squeak':lambda d:.5*gl(1800,2600,.1)*dec(.1,18),
+ 'brake':lambda d:.5*bp(nz(.6),2000,6500)*dec(.6,3)+.3*gl(3200,1800,.6)*dec(.6,3),
+ 'creak':lambda d:.35*bp(gl(300,520,.5,'saw'),100,1200)*(1+.5*np.sin(2*np.pi*24*tt(.5)))*dec(.5,3),
+ 'crack':lambda d:bp(nz(.25),1000,9000)*dec(.25,18)+.7*gl(240,60,.25)*dec(.25,10),
+ 'scratch':lambda d:.6*gl(1400,300,.45,'saw')*dec(.45,2)+.4*bp(nz(.45),800,6000)*dec(.45,2),
+ 'flush':lambda d:.8*bp(nz(.9),300,3000)*sw(.9)+.3*bp(nz(.9),60,300)*sw(.9),
+ 'splash':lambda d:ov(bp(nz(.7),600,8000)*dec(.7,5),.4*gl(900,300,.5)*dec(.5,8)),
+ 'slide':lambda d:.8*gl(1900,240,.8)*dec(.8,1.6),
+ 'hole':lambda d:ov(.8*gl(1000,110,1.2)*dec(1.2,2.5),.4*bp(nz(1.2),40,300)*dec(1.2,2)),
+ 'rumble':lambda d:3*bp(nz(d),30,160)*sw(d),
+ 'yawn':lambda d:.5*gl(260,120,.9)*sw(.9)**.5+.2*bp(nz(.9),200,900)*sw(.9),
+ 'sting':lambda d:bp(ov(gl(110,105,1.4,'saw'),gl(116,114,1.4,'saw'),gl(165,160,1.4,'saw'),.5*gl(880,870,1.4)*(1+.5*np.sin(2*np.pi*9*tt(1.4)))),60,2500)*dec(1.4,3),
+ 'birds':S_birds,'bell':S_bell,'alarm':S_alarm,'murmur':S_murmur,'laugh':S_laugh,'steps':S_steps,'horn':S_horn,'snore':S_snore,
+ 'bus':S_bus,'gurgle':S_gurgle,'heart':S_heart,'chalk':S_chalk,'buzz':S_buzz,'sadtb':S_sadtb,'sparkle':S_sparkle,
+}
+def music(mood,d,seed):
+    r=np.random.default_rng(seed); o=np.zeros(N(d)+N(2)); t=0
+    if mood=='fun':
+        sc=[262,294,330,392,440,523,588]; b=60/132/2; i=0
+        while t<d:
+            f=sc[r.integers(0,len(sc))]; tn=tt(.5); at(o,t,(np.sin(2*np.pi*f*tn)+.3*np.sin(4*np.pi*f*tn))*dec(.5,7)*.5)
+            if i%2==0: at(o,t,gl(131,128,.3)*dec(.3,6)*.7)
+            t+=b; i+=1
+    elif mood=='tense':
+        o[:N(d)]+=bp(gl(55,55,d,'saw'),40,200)*.5*(1+.3*np.sin(2*np.pi*.5*tt(d)))
+        while t<d: at(o,t,bp(nz(.04),2000,5000)*dec(.04,25)*.3); t+=.5
+    elif mood=='sad':
+        for f in (220,262,330,262):
+            if t>=d: break
+            tn=tt(1.6); at(o,t,np.sin(2*np.pi*f*tn)*(1+.08*np.sin(2*np.pi*5*tn))*sw(1.6)**.6*.45); t+=1.3
+    x=o[:N(d)]; fade=np.minimum(1,np.minimum(tt(d),d-tt(d))/.15); return x*fade
+def wav_write(path,x):
+    x=np.clip(x,-1,1); s=(np.stack([x,x],1)*32767).astype('<i2')
+    with wave.open(path,'wb') as w: w.setnchannels(2); w.setsampwidth(2); w.setframerate(SR); w.writeframes(s.tobytes())
+def build_audio(tl, work, audio):
+    n=N(tl['duration'])+SR; sfx=np.zeros(n); mus=np.zeros(n); cnt=0
+    for si,sc in enumerate(tl['scenes']):
+        d=sc['b']-sc['a']
+        if sc['mu']: seg=music(sc['mu'],d,si+11); i=N(sc['a']); mus[i:i+len(seg)]+=seg[:max(0,n-i)]
+        for fr,name,g,*dd in sc['sfx']:
+            dur=dd[0] if dd else 1.0
+            x=SND[name](dur); pk=np.max(np.abs(x))+1e-9; at(sfx,sc['a']+fr*d,x/pk*g); cnt+=1
+        say(f"   audio  scene {si+1:2d}/{len(tl['scenes'])} {sc['id']:<10} {bar((si+1)/len(tl['scenes']),20)}")
+    sfx/=max(1,np.max(np.abs(sfx))); mus/=max(1,np.max(np.abs(mus)))
+    wav_write(os.path.join(work,'sfx.wav'),sfx); wav_write(os.path.join(work,'music.wav'),mus)
+    flt=("[0:a]aformat=sample_rates=44100:channel_layouts=stereo,loudnorm=I=-14:TP=-1.5:LRA=7,asplit=2[v1][v2];"
+         "[1:a]volume=0.34[s];[2:a]volume=0.14[m];[s][m]amix=inputs=2:normalize=0:duration=longest[bed];"
+         "[bed][v1]sidechaincompress=threshold=0.02:ratio=10:attack=5:release=350:makeup=1[duck];"
+         "[v2][duck]amix=inputs=2:normalize=0:duration=longest,alimiter=limit=0.95[out]")
+    mix=os.path.join(work,'mix.wav')
+    run(["ffmpeg","-y","-v","error","-i",audio,"-i",os.path.join(work,'sfx.wav'),"-i",os.path.join(work,'music.wav'),"-filter_complex",flt,"-map","[out]","-t",f"{tl['duration']:.3f}","-ar","44100",mix])
+    say(f"   {cnt} sound effects placed; voice is loudness-normalised and SFX/music are ducked under it")
+    return mix
 
-export const makeFx = (f: number) => {
-  const t = f / FPS; let i = 0;
-  for (let k = 0; k < A.scenes.length; k++) if (f >= A.scenes[k].start) i = k;
-  const sc = A.scenes[i]; const len = sc.end - sc.start; const lf = f - sc.start;
-  const env = A.env[Math.min(f, A.env.length - 1)];
-  const pulse = (type: string, decay = 0.25) => { let m = 0; for (const e of (EV[type] || [])) { const d = t - e.t; if (d >= 0) m = Math.max(m, Math.exp(-d / decay) * e.v); } return m; };
-  const within = (type: string) => { let m = 0; for (const e of (EV[type] || [])) if (t >= e.t && t <= e.t + e.dur) m = Math.max(m, e.v); return m; };
-  const since = (type: string) => { let r = -1; for (const e of (EV[type] || [])) if (t >= e.t) r = t - e.t; return r; };
-  return { f, t, i, lf, len, p: lf / Math.max(1, len), env, b: Math.floor(f / 5), pulse, within, since, sc };
-};
-export const Fx = React.createContext<any>(null);
-export const useFx = () => React.useContext(Fx);
-
-export const smoothPath = (pts: P[], closed = true) => {
-  const n = pts.length; const g = (i: number) => pts[closed ? (i + n) % n : Math.max(0, Math.min(n - 1, i))];
-  let d = 'M' + pts[0][0].toFixed(1) + ',' + pts[0][1].toFixed(1); const m = closed ? n : n - 1;
-  for (let i = 0; i < m; i++) {
-    const p0 = g(i - 1), p1 = g(i), p2 = g(i + 1), p3 = g(i + 2);
-    const c1 = [p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6], c2 = [p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6];
-    d += 'C' + c1[0].toFixed(1) + ',' + c1[1].toFixed(1) + ' ' + c2[0].toFixed(1) + ',' + c2[1].toFixed(1) + ' ' + p2[0].toFixed(1) + ',' + p2[1].toFixed(1);
-  }
-  return closed ? d + 'Z' : d;
-};
-export const ell = (cx: number, cy: number, rx: number, ry: number, n = 10, rot = 0): P[] => {
-  const out: P[] = []; const c = Math.cos(rot), s = Math.sin(rot);
-  for (let k = 0; k < n; k++) { const a = (k / n) * Math.PI * 2; const x = Math.cos(a) * rx, y = Math.sin(a) * ry; out.push([cx + x * c - y * s, cy + x * s + y * c]); }
-  return out;
-};
-export const box = (x: number, y: number, w: number, h: number): P[] => [[x, y], [x + w / 2, y], [x + w, y], [x + w, y + h / 2], [x + w, y + h], [x + w / 2, y + h], [x, y + h], [x, y + h / 2]];
-
-// hand-drawn "boiling" line: every shape re-wobbles at 12 fps like traditional frame-by-frame animation
-export const Ink: React.FC<any> = ({ pts, fill = 'none', stroke = C.ink, sw = 6, seed = 0, amp = 2, closed = true, smooth = true, op = 1, blend, dash }) => {
-  const { b } = useFx();
-  const q: P[] = pts.map((p: P, i: number) => [p[0] + (hash(i * 3.1 + seed * 7.7 + b * 13.3) - 0.5) * 2 * amp, p[1] + (hash(i * 5.3 + seed * 3.3 + b * 17.9 + 50) - 0.5) * 2 * amp] as P);
-  const d = smooth ? smoothPath(q, closed) : 'M' + q.map((p) => p[0].toFixed(1) + ',' + p[1].toFixed(1)).join('L') + (closed ? 'Z' : '');
-  return <path d={d} fill={fill} stroke={stroke} strokeWidth={sw} strokeLinejoin="round" strokeLinecap="round" opacity={op} strokeDasharray={dash} style={blend ? { mixBlendMode: blend } : undefined} />;
-};
-
-export const Glow: React.FC<any> = ({ id, x, y, r, color = '242,227,160', a = 0.5, sx = 1, sy = 1, blend = 'screen' }) => (
-  <g style={{ mixBlendMode: blend }}>
-    <defs><radialGradient id={id} cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stopColor={'rgb(' + color + ')'} stopOpacity={a} />
-      <stop offset="45%" stopColor={'rgb(' + color + ')'} stopOpacity={a * 0.35} />
-      <stop offset="100%" stopColor={'rgb(' + color + ')'} stopOpacity={0} />
-    </radialGradient></defs>
-    <ellipse cx={x} cy={y} rx={r * sx} ry={r * sy} fill={'url(#' + id + ')'} />
-  </g>
-);
-export const Dark: React.FC<any> = ({ id = 'dk', x = 540, y = 960, r = 1300, a = 0.8, inner = 0.25 }) => (
-  <g>
-    <defs><radialGradient id={id} cx={x} cy={y} r={r} gradientUnits="userSpaceOnUse">
-      <stop offset={inner} stopColor="#04070f" stopOpacity={0} /><stop offset="1" stopColor="#04070f" stopOpacity={a} />
-    </radialGradient></defs>
-    <rect width="1080" height="1920" fill={'url(#' + id + ')'} />
-  </g>
-);
-export const Dust: React.FC<any> = ({ n = 30, x0 = 0, y0 = 0, w = 1080, h = 1920, color = C.yel, a = 0.5, seed = 1, vy = -14, op = 1 }) => {
-  const { t } = useFx(); const els: any[] = [];
-  for (let k = 0; k < n; k++) {
-    const px = x0 + (((hash(k + seed) * w + noise(t * 0.4 + k, seed) * 40) % w) + w) % w;
-    const py = y0 + (((hash(k * 7 + seed) * h + t * vy * (0.5 + hash(k))) % h) + h) % h;
-    els.push(<circle key={k} cx={px} cy={py} r={0.8 + hash(k * 5) * 2.4} fill={color} opacity={a * op * (0.3 + 0.7 * hash(k * 9 + Math.floor(t * 2)))} />);
-  }
-  return <g>{els}</g>;
-};
-export const Shadow: React.FC<any> = ({ dx = 0, dy = 0, sk = -20, sc = 1, op = 0.45, ox = 540, oy = 1200, children }) => (
-  <g opacity={op} filter="url(#bl6)" transform={'translate(' + dx + ',' + dy + ') translate(' + ox + ',' + oy + ') skewX(' + sk + ') scale(' + sc + ') translate(' + (-ox) + ',' + (-oy) + ')'}>{children}</g>
-);
-
-// ----------------------------------------------------------------------------- the phone
-export const PhoneUI: React.FC<any> = ({ x, y, w = 190, h = 330, mode = 'dark' }) => {
-  const { p, t } = useFx();
-  const bub = (key: string, side: number, yy: number, fw: number, show: number) => {
-    if (p < show) return null; const k = ease((p - show) / 0.04); const bw = w * fw;
-    return (<g key={key} opacity={k} transform={'translate(0,' + (1 - k) * 8 + ')'}>
-      <Ink pts={box(side > 0 ? w - 14 - bw : 14, yy, bw, h * 0.085)} fill={side > 0 ? C.yel2 : '#2b3a5e'} stroke="none" amp={0.5} seed={yy} />
-      <rect x={(side > 0 ? w - 14 - bw : 14) + 8} y={yy + h * 0.028} width={bw * 0.7} height={h * 0.012} rx={2} fill={C.ink} opacity={0.45} />
-      {side > 0 && <rect x={w - 14 - bw + bw * 0.62} y={yy + h * 0.06} width={bw * 0.28} height={h * 0.008} rx={2} fill={C.ink} opacity={0.5} />}
-    </g>);
-  };
-  const dots = (yy: number) => [0, 1, 2].map((k) => <circle key={k} cx={26 + k * 11} cy={yy} r={3.4} fill="#7c8fb6" opacity={0.4 + 0.6 * Math.max(0, Math.sin(t * 8 - k * 0.9))} />);
-  const flash = Math.floor(t * 5) % 2;
-  let screen: any = null;
-  if (mode === 'alert') {
-    screen = (<g>
-      <rect x={10} y={20} width={w - 20} height={h - 40} rx={10} fill={flash ? '#e8dc98' : '#2a2415'} />
-      <Ink pts={[[w / 2, h * 0.28], [w * 0.2, h * 0.64], [w * 0.8, h * 0.64]]} fill={flash ? C.ink : C.yel} stroke="none" amp={0.8} seed={4} />
-      <rect x={w / 2 - 4} y={h * 0.42} width={8} height={h * 0.1} rx={3} fill={flash ? C.yel : C.ink} />
-      <circle cx={w / 2} cy={h * 0.575} r={5} fill={flash ? C.yel : C.ink} />
-    </g>);
-  } else if (mode !== 'dark') {
-    const a = mode === 'chat' ? [[1, .10, .62], [1, .28, .45]] : mode === 'chat2' ? [[1, .08, .74]] : [[1, .08, .6], [1, .30, .5], [1, .52, .7]];
-    screen = (<g>
-      <rect x={10} y={20} width={w - 20} height={h - 40} rx={10} fill="#0d1425" />
-      <rect x={10} y={20} width={w - 20} height={h * 0.1} rx={10} fill="#18223b" />
-      <circle cx={30} cy={20 + h * 0.05} r={h * 0.028} fill={C.skinSh} /><rect x={52} y={20 + h * 0.035} width={w * 0.32} height={5} rx={2} fill="#7c8fb6" opacity={0.7} />
-      {a.map((m: number[], k: number) => bub('o' + k, 1, h * (0.2 + k * 0.13), m[2], m[1]))}
-      {mode === 'chat' && (p > 0.42 && p < 0.62 ? dots(h * 0.46) : null)}
-      {mode === 'chat' && bub('i1', -1, h * 0.46, 0.5, 0.62)}
-      {mode === 'chat2' && bub('i2', -1, h * 0.34, 0.62, 0.46)}
-      {mode === 'chat2' && bub('i3', -1, h * 0.46, 0.4, 0.56)}
-      {mode === 'empty' && <g><circle cx={w - 24} cy={20 + h * 0.05} r={4} fill="#555" /><rect x={w - 70} y={h * 0.86} width={52} height={5} rx={2} fill="#7c8fb6" opacity={0.35} /></g>}
-    </g>);
-  }
-  return (<g transform={'translate(' + (x - w / 2) + ',' + y + ')'}>
-    <Ink pts={box(0, 0, w, h)} fill="#090c14" sw={7} seed={61} amp={1.2} />
-    {screen}
-  </g>);
-};
-
-// ----------------------------------------------------------------------------- the character
-export const Character: React.FC<any> = (props) => {
-  const { x, y, s = 1, fear = 0.3, look = [0, 0], mouth = 'flat', hands = 'none', tilt = 0, lit = 0, litDir = -1, tint, seed = 1, phoneAt, sleep = 0, tears = 0, children } = props;
-  const { f, t, env } = useFx();
-  const trem = fear * 2.4 + env * 1.4;
-  const ox = noise(f * 0.8, seed) * trem, oy = noise(f * 0.8, seed + 4) * trem * 0.6;
-  const br = 1 + Math.sin(t * (1.5 + fear * 2.5)) * 0.012 * (1 + fear);
-  const bt = (t + seed * 1.3) % 3.9; const blinkRaw = bt < 0.14 ? Math.sin((bt / 0.14) * Math.PI) : 0;
-  const open = clamp(0.95 + fear * 0.5 - Math.max(blinkRaw, sleep) * 1.1, 0.05, 1.5);
-  const F = (c: string) => (tint ? tint : c);
-  const K = tint ? 'none' : C.ink;
-  const pr = Math.min(lerp(16, 7, clamp(fear)), 34 * open);
-
-  const eye = (sx: number) => {
-    const ex = sx * 47, ey = -205;
-    const lx = look[0] * 13 + noise(f * 0.35, seed + sx) * fear * 3, ly = look[1] * 10 + noise(f * 0.31, seed + 3 + sx) * fear * 3;
-    return (<g key={'e' + sx}>
-      <Ink pts={ell(ex, ey, 33, 37 * open, 10)} fill={F(C.white)} stroke={K} sw={5} seed={seed + sx + 10} amp={1.2} />
-      {open > 0.25 && !tint && <g>
-        <circle cx={ex + lx} cy={ey + ly * open} r={pr} fill="#0a0a10" />
-        <circle cx={ex + lx - pr * 0.35} cy={ey + ly * open - pr * 0.35} r={pr * 0.28} fill={C.yel} opacity={0.9} />
-      </g>}
-      {!tint && <Ink pts={[[ex - 36, ey - 4 * open], [ex, ey - 40 * open - 2], [ex + 36, ey - 4 * open]]} closed={false} stroke={C.skinDk} sw={7} seed={seed + sx + 20} amp={1} />}
-      {!tint && <Ink pts={[[ex - 28, -163], [ex, -152], [ex + 28, -163]]} closed={false} stroke={C.skinDk} sw={5} op={0.55} seed={seed + sx + 25} amp={0.8} />}
-    </g>);
-  };
-  const brow = (sx: number) => (<Ink key={'br' + sx} pts={[[sx * 84, -248 + fear * 10], [sx * 48, -266 - fear * 14], [sx * 14, -256 - fear * 26]]} closed={false} stroke={C.hair} sw={14} seed={seed + 30 + sx} amp={1.2} />);
-  const mY = -106; let mouthEl: any;
-  if (mouth === 'gasp') mouthEl = <Ink pts={ell(0, mY, 15 + fear * 6, 20 + env * 12 + fear * 6, 8)} fill="#1a0b0f" stroke={K} sw={5} seed={seed + 40} amp={0.8} />;
-  else if (mouth === 'open') mouthEl = <Ink pts={ell(0, mY, 28, 16 + env * 20, 8)} fill="#1a0b0f" stroke={K} sw={5} seed={seed + 40} amp={0.8} />;
-  else if (mouth === 'frown') mouthEl = <Ink pts={[[-36, -96], [0, -118], [36, -96]]} closed={false} stroke={K} sw={6} seed={seed + 40} amp={1} />;
-  else if (mouth === 'tremble') mouthEl = <Ink pts={[0, 1, 2, 3, 4, 5, 6].map((k) => [-34 + k * 11.3, mY + (k % 2 ? -4 : 4) * (0.6 + fear)] as P)} closed={false} smooth={false} stroke={K} sw={6} seed={seed + 40} amp={2} />;
-  else mouthEl = <Ink pts={[[-30, mY], [0, mY + 2], [30, mY - 2]]} closed={false} stroke={K} sw={6} seed={seed + 40} amp={1} />;
-
-  const arm = (ax: number, ay: number, bx: number, by: number, sd: number) => {
-    const dx = bx - ax, dy = by - ay, L = Math.hypot(dx, dy) || 1, nx = -dy / L, ny = dx / L; const bend = sd > 0 ? 14 : -14;
-    return <Ink key={'a' + sd} pts={[[ax + nx * 44, ay + ny * 44], [(ax + bx) / 2 + nx * 42 + bend, (ay + by) / 2 + ny * 42], [bx + nx * 36, by + ny * 36], [bx - nx * 36, by - ny * 36], [(ax + bx) / 2 - nx * 42 + bend, (ay + by) / 2 - ny * 42], [ax - nx * 44, ay - ny * 44]]} fill={F(C.hood)} stroke={K} sw={7} seed={sd + 50} amp={2} />;
-  };
-  const hand = (hx: number, hy: number, rot: number, sc: number, sd: number) => (
-    <g key={'h' + sd} transform={'translate(' + hx + ',' + hy + ') rotate(' + rot + ') scale(' + sc + ')'}>
-      {[0, 1, 2, 3].map((k) => <Ink key={k} pts={ell((k - 1.5) * 21, -44 - (k === 1 || k === 2 ? 8 : 0), 10.5, 27, 7)} fill={F(C.skin)} stroke={K} sw={5} seed={sd + k + 1} amp={1} />)}
-      <Ink pts={ell(0, 0, 40, 36, 9)} fill={F(C.skin)} stroke={K} sw={5} seed={sd} amp={1.2} />
-      <Ink pts={ell(-46, -6, 12, 26, 7, -0.7)} fill={F(C.skin)} stroke={K} sw={5} seed={sd + 9} amp={1} />
-    </g>
-  );
-  let hp: number[][] = [];
-  if (hands === 'ears') hp = [[-172, -190, -8], [172, -190, 8]];
-  else if (hands === 'mouth') hp = [[22, -108, 0], [-70, 160, 10]];
-  else if (hands === 'phone') hp = phoneAt || [[-100, 178, -12], [100, 178, 12]];
-  else if (hands === 'hug') hp = [[-80, 190, -70], [80, 190, 70]];
-  const sd = -litDir || 1;
-
-  return (
-    <g transform={'translate(' + (x + ox) + ',' + (y + oy) + ') scale(' + s + ',' + s * br + ')'}>
-      <Ink pts={[[-270, 440], [-275, 170], [-225, 40], [-120, -22], [0, -34], [120, -22], [225, 40], [275, 170], [270, 440]]} fill={F(C.hood)} stroke={K} sw={7} seed={seed + 1} amp={2.5} />
-      <Ink pts={ell(0, -28, 118, 36, 10)} fill={F(C.hoodDk)} stroke={K} sw={6} seed={seed + 2} amp={1.5} />
-      {!tint && <Ink pts={[[-30, -6], [-34, 80]]} closed={false} smooth={false} stroke={C.hoodDk} sw={6} seed={seed + 3} amp={1} />}
-      {!tint && <Ink pts={[[30, -6], [34, 90]]} closed={false} smooth={false} stroke={C.hoodDk} sw={6} seed={seed + 4} amp={1} />}
-      {hands !== 'none' && hands !== 'ears' && hp.map((h, k) => arm(k ? 215 : -215, 40, h[0] * 0.8 + (k ? 40 : -40) * 0.2, h[1] + 36, k ? 1 : -1))}
-      {hands === 'ears' && hp.map((h, k) => arm(k ? 215 : -215, 40, h[0], h[1] + 70, k ? 1 : -1))}
-      <Ink pts={box(-46, -96, 92, 80)} fill={F(C.skinSh)} stroke={K} sw={6} seed={seed + 5} amp={1.5} />
-      <g transform={'rotate(' + tilt + ' 0 -50)'}>
-        <Ink pts={ell(0, -218, 132, 148, 12)} fill={F(C.hair)} stroke={K} sw={7} seed={seed + 6} amp={2} />
-        <Ink pts={ell(-112, -195, 20, 32, 8)} fill={F(C.skinSh)} stroke={K} sw={5} seed={seed + 7} amp={1} />
-        <Ink pts={ell(112, -195, 20, 32, 8)} fill={F(C.skinSh)} stroke={K} sw={5} seed={seed + 8} amp={1} />
-        <Ink pts={ell(0, -200, 112, 132, 12)} fill={F(C.skin)} stroke={K} sw={7} seed={seed + 9} amp={1.8} />
-        {!tint && <Ink pts={[[sd * 78, -318], [sd * 116, -230], [sd * 108, -120], [sd * 62, -76], [sd * 92, -170], [sd * 96, -250]]} fill={C.skinSh} stroke="none" op={0.6} seed={seed + 12} amp={1.5} />}
-        {!tint && lit > 0 && <Ink pts={ell(0, -148, 100, 80, 10)} fill={C.yel} stroke="none" op={0.3 * lit} blend="screen" seed={seed + 13} amp={1} />}
-        {!tint && lit > 0 && <Ink pts={[[litDir * 110, -270], [litDir * 118, -200], [litDir * 104, -130]]} closed={false} stroke={C.yel} sw={6} op={0.55 * lit} seed={seed + 14} amp={1} />}
-        {!tint && eye(-1)}{!tint && eye(1)}{!tint && brow(-1)}{!tint && brow(1)}
-        {tint && <g />}
-        {!tint && <Ink pts={[[-4, -196], [-12, -160], [6, -155]]} closed={false} stroke={C.skinDk} sw={5} seed={seed + 15} amp={0.8} />}
-        {!tint && mouthEl}
-        {!tint && tears > 0 && [-1, 1].map((q) => <Ink key={'t' + q} pts={[[q * 46, -168], [q * 52, -168 + 40 * tears], [q * 50, -168 + 80 * tears]]} closed={false} stroke="#9fb3c8" sw={5} op={0.7} seed={seed + 16 + q} amp={1} />)}
-        {!tint && fear > 0.45 && [0, 1, 2].map((k) => { const ph = (t * 0.35 + k * 0.37 + seed * 0.1) % 1; const dx = [-86, 92, -60][k], dy = -300 + ph * 150;
-          return <Ink key={'s' + k} pts={[[dx, dy - 14], [dx + 8, dy + 4], [dx, dy + 12], [dx - 8, dy + 4]]} fill="#aab8c8" stroke="none" op={0.6 * (1 - ph) * clamp((fear - 0.4) * 3)} seed={k} amp={0.5} />; })}
-        <Ink pts={[[-118, -215], [-100, -310], [-40, -345], [40, -345], [105, -300], [118, -215], [80, -262], [30, -272], [-20, -288], [-70, -255]]} fill={F(C.hair)} stroke={K} sw={6} seed={seed + 17} amp={2} />
-      </g>
-      {children}
-      {hp.map((h, k) => hand(h[0], h[1], h[2], hands === 'mouth' && k === 0 ? 1.25 : 1, k * 7 + 3))}
-    </g>
-  );
-};
-'''
-FILES["src/shots.tsx"] = r'''import React from 'react';
-import { A, C, Ink, Glow, Dark, Dust, Shadow, PhoneUI, Character, useFx, clamp, lerp, ease, hash, noise, ell, box, P } from './lib';
-
-const lines = (n: number, f: (k: number) => any) => { const o: any[] = []; for (let k = 0; k < n; k++) o.push(f(k)); return o; };
-
-// ============================================================ bedroom (scenes 0-2)
-export const Bed: React.FC<any> = ({ cfg }) => {
-  const { t, f, p, i, env, pulse, within, since } = useFx();
-  const off = since('lampoff') >= 0;
-  const lamp = off ? clamp(1 - since('lampoff') * 9) : (0.82 + 0.18 * noise(f * 0.3, 3)) * (1 - 0.4 * pulse('alert', 0.5) * Math.abs(Math.sin(t * 13)));
-  const sleep = i === 0 ? clamp(1 - (t - 0.8) * 3) : 0;
-  const fear = lerp(cfg.fear[0], cfg.fear[1], p) + env * 0.1;
-  const screenOn = i >= 1 || within('alert') > 0;
-  const glow = (off ? 1 : 0.65) * (screenOn ? 0.7 + 0.3 * (Math.floor(t * 5) % 2) : 0.08);
-  const chr = (props: any) => <Character x={540} y={1130} s={1.45} fear={fear} look={[0, 0.7]} mouth={fear > 0.6 ? 'tremble' : 'flat'} hands="phone" phoneAt={[[-70, 185, -10], [70, 185, 10]]} sleep={sleep} tilt={sleep * 6} lit={0.5 + glow * 0.4} litDir={-1} {...props}>
-    <PhoneUI x={0} y={95} w={150} h={270} mode={screenOn ? 'alert' : 'dark'} />
-  </Character>;
-  return (<g>
-    <rect width="1080" height="1500" fill={C.n1} />
-    {lines(10, (k) => <Ink key={k} pts={[[k * 120 + 20, 0], [k * 120 + 22, 1180]]} closed={false} smooth={false} stroke={C.n2} sw={26} op={0.28} amp={1.5} seed={k} />)}
-    <rect y="1170" width="1080" height="340" fill={C.b0} />
-    <Ink pts={box(0, 1160, 1080, 26)} smooth={false} fill={C.b1} sw={4} seed={3} amp={1} />
-    {lines(6, (k) => <Ink key={'p' + k} pts={box(30 + k * 180, 1215, 150, 240)} smooth={false} fill="none" stroke={C.b1} sw={5} seed={k + 5} amp={1.5} />)}
-    <rect y="1500" width="1080" height="420" fill="#1a120c" />
-    {lines(7, (k) => <Ink key={'f' + k} pts={[[0, 1540 + k * 58], [1080, 1544 + k * 58]]} closed={false} smooth={false} stroke={C.b0} sw={4} op={0.7} amp={2} seed={k + 20} />)}
-    {/* window with drawn curtains */}
-    <Ink pts={box(70, 250, 290, 580)} smooth={false} fill="#1b2f58" stroke={C.b2} sw={22} seed={30} amp={1.5} />
-    <Ink pts={[[78, 256], [210, 256], [214, 600], [190, 830], [78, 830]]} fill={C.b1} sw={6} seed={31} amp={2} />
-    <Ink pts={[[352, 256], [222, 256], [216, 600], [240, 830], [352, 830]]} fill={C.b1} sw={6} seed={32} amp={2} />
-    {lines(5, (k) => <Ink key={'c' + k} pts={[[100 + k * 28, 270], [104 + k * 28, 800]]} closed={false} stroke={C.b0} sw={5} op={0.7} seed={k + 33} amp={2} />)}
-    {/* wardrobe */}
-    <Shadow dx={90} dy={0} sk={-8} sc={1.0} op={0.35} ox={900} oy={1500}><rect x={780} y={380} width={260} height={1120} fill="#000" /></Shadow>
-    <Ink pts={box(780, 380, 270, 1120)} smooth={false} fill={C.b1} stroke={C.ink} sw={8} seed={40} amp={2} />
-    <Ink pts={box(770, 350, 290, 44)} smooth={false} fill={C.b2} sw={7} seed={41} amp={1.5} />
-    <Ink pts={box(800, 430, 105, 980)} smooth={false} fill="none" stroke={C.b0} sw={7} seed={42} amp={2} />
-    <Ink pts={box(925, 430, 105, 980)} smooth={false} fill="none" stroke={C.b0} sw={7} seed={43} amp={2} />
-    <circle cx={905} cy={900} r={12} fill={C.yel2} /><circle cx={925} cy={900} r={12} fill={C.yel2} />
-    {/* pictures */}
-    <g transform="rotate(-3 550 450)"><Ink pts={box(450, 350, 190, 200)} smooth={false} fill={C.n0} stroke={C.b2} sw={14} seed={44} amp={1.5} />
-      <Ink pts={[[460, 530], [520, 450], [560, 500], [600, 430], [632, 530]]} fill={C.n2} stroke="none" seed={45} /></g>
-    {/* bed */}
-    <Ink pts={[[200, 1500], [200, 980], [330, 870], [540, 840], [750, 870], [880, 980], [880, 1500]]} fill={C.b2} stroke={C.ink} sw={9} seed={46} amp={2} />
-    <Ink pts={ell(380, 1050, 150, 90, 10)} fill="#7a766c" sw={7} seed={47} amp={2} />
-    <Ink pts={ell(700, 1050, 150, 90, 10)} fill="#7a766c" sw={7} seed={48} amp={2} />
-    {/* long shadow of the character thrown by the lamp */}
-    <Shadow dx={330} dy={-120} sk={-22} sc={1.25} op={0.45} ox={540} oy={1300}>{chr({ tint: '#02040a', hands: 'none', children: null })}</Shadow>
-    {chr({})}
-    {/* blanket */}
-    <Ink pts={[[100, 1470], [300, 1440], [540, 1460], [780, 1440], [980, 1470], [1080, 1560], [1080, 1920], [0, 1920], [0, 1560]]} fill={C.b1} stroke={C.ink} sw={9} seed={49} amp={3} />
-    {lines(5, (k) => <Ink key={'w' + k} pts={[[120 + k * 200, 1560], [150 + k * 200, 1740], [110 + k * 200, 1900]]} closed={false} stroke={C.b0} sw={6} op={0.8} seed={k + 50} amp={3} />)}
-    {/* night lamp + table */}
-    <Ink pts={box(60, 1250, 230, 300)} smooth={false} fill={C.b1} stroke={C.ink} sw={8} seed={60} amp={2} />
-    <Ink pts={box(80, 1330, 190, 90)} smooth={false} fill={C.b2} stroke={C.ink} sw={6} seed={61} amp={1.5} />
-    <Ink pts={[[178, 1250], [182, 1140]]} closed={false} stroke={C.ink} sw={10} seed={62} amp={1} />
-    <Ink pts={[[112, 1050], [250, 1050], [292, 1175], [70, 1175]]} fill={off ? '#2a2318' : C.yel} stroke={C.ink} sw={7} op={1} seed={63} amp={1.5} />
-    <Dark x={540} y={1150} r={1450} a={0.82 - env * 0.05} />
-    <Glow id="g1" x={180} y={1130} r={900} a={0.6 * lamp} />
-    <Glow id="g2" x={540} y={1380} r={560} a={0.5 * glow} color="225,232,255" />
-    <Dust n={34} x0={150} y0={700} w={700} h={800} a={0.5 * (0.3 + lamp)} seed={3} />
-  </g>);
-};
-
-// ============================================================ close-up face (scenes 3,5,6,12,14)
-export const Face: React.FC<any> = ({ cfg }) => {
-  const { t, f, p, env, pulse } = useFx();
-  const fear = clamp(lerp(cfg.fear[0], cfg.fear[1], p) + env * 0.12);
-  const mouth = p < (cfg.sw || 0.5) ? cfg.mouth : (cfg.mouth2 || cfg.mouth);
-  const glow = 0.8 + 0.2 * noise(f * 0.25, 2);
-  const hands = cfg.hands === 'mouthLate' ? (p > 0.82 ? 'mouth' : 'none') : cfg.hands;
-  const ch = (props: any) => <Character x={540} y={1180} s={2.7} fear={fear} look={cfg.look(p, t)} mouth={mouth} hands={hands} phoneAt={[[-110, 235, -10], [110, 235, 10]]} lit={cfg.lit} litDir={cfg.litDir || 0} tears={cfg.tears ? clamp((p - 0.3) * 2) : 0} tilt={cfg.tilt || 0} {...props}>
-    {cfg.phone && <PhoneUI x={0} y={60} w={190} h={330} mode={cfg.phone} />}
-  </Character>;
-  return (<g>
-    <rect width="1080" height="1920" fill={C.n1} />
-    {lines(7, (k) => <Ink key={k} pts={box(k * 165 - 20, -20, 150, 1960)} smooth={false} fill={C.b0} stroke={C.n0} sw={6} op={0.8} seed={k} amp={2} />)}
-    <Shadow dx={260} dy={-260} sk={-8} sc={1.5} op={0.6} ox={540} oy={1180}>{ch({ tint: '#02040a', hands: 'none', children: null })}</Shadow>
-    {ch({})}
-    <Dark x={540} y={900} r={1350} a={0.86 - env * 0.06} inner={0.2} />
-    <Glow id="g3" x={540} y={cfg.phone ? 1500 : 1650} r={900} a={0.5 * glow * (cfg.phone ? 1 : 0.6)} color={cfg.phone ? '232,236,255' : '242,227,160'} />
-    <Dust n={26} x0={0} y0={200} w={1080} h={1400} a={0.35} seed={5} />
-  </g>);
-};
-
-// ============================================================ bathroom (scenes 4, 13)
-export const Bath: React.FC<any> = ({ cfg }) => {
-  const { t, f, p, env, pulse, within } = useFx();
-  const enter = cfg.mode === 'enter';
-  const fear = clamp(lerp(cfg.fear[0], cfg.fear[1], p) + env * 0.12);
-  const walk = enter ? ease(clamp(p / 0.38)) : 1;
-  const cx = enter ? lerp(1350, 540, walk) : 540;
-  const crouch = enter ? ease(clamp((p - 0.36) / 0.2)) : 1;
-  const bob = enter && p < 0.38 ? Math.abs(Math.sin(t * 7)) * 22 : 0;
-  const cy = lerp(1010, 1250, crouch) - bob;
-  const beam = 0.55 + 0.2 * noise(f * 0.2, 6) + 0.1 * env;
-  const doorX = enter ? lerp(1080, 880, clamp((p - 0.76) / 0.05)) : 1080;
-  const crack = cfg.mode === 'shake' ? clamp((p - 0.2) * 1.6) : 0;
-  const ch = (props: any) => <Character x={cx} y={cy} s={1.55} fear={fear} look={[-0.6, 0.2]} mouth={fear > 0.7 ? 'tremble' : 'flat'} hands={cfg.hands} lit={0.7} litDir={1} {...props}>
-    {cfg.hands === 'hug' && <Ink pts={ell(0, 175, 165, 100, 10)} fill="#8f8b7d" sw={7} seed={77} amp={2} />}
-  </Character>;
-  return (<g>
-    <rect width="1080" height="1500" fill="#13244a" />
-    {lines(9, (k) => <Ink key={'v' + k} pts={[[k * 135, 0], [k * 135 + 2, 1500]]} closed={false} smooth={false} stroke={C.n1} sw={4} amp={1.5} seed={k} />)}
-    {lines(12, (k) => <Ink key={'h' + k} pts={[[0, k * 130], [1080, k * 130 + 2]]} closed={false} smooth={false} stroke={C.n1} sw={4} amp={1.5} seed={k + 20} />)}
-    <rect y="1500" width="1080" height="420" fill={C.b0} />
-    {lines(8, (k) => <Ink key={'t' + k} pts={[[k * 150, 1500], [k * 150 - 60 + (k - 4) * 10, 1920]]} closed={false} smooth={false} stroke={C.n0} sw={5} op={0.6} amp={2} seed={k + 40} />)}
-    <Ink pts={box(560, 1170, 520, 330)} fill="#6e7890" sw={8} seed={51} amp={2} />
-    <Ink pts={box(560, 1150, 520, 40)} smooth={false} fill="#8d95a8" sw={6} seed={52} amp={1} />
-    <Ink pts={box(30, 980, 260, 40)} fill="#8d95a8" sw={7} seed={53} amp={1.5} />
-    <Ink pts={box(80, 1020, 150, 480)} fill="#7a8398" sw={7} seed={54} amp={2} />
-    <Ink pts={box(50, 520, 220, 330)} smooth={false} fill="#0a1228" stroke={C.b2} sw={12} seed={55} amp={1.5} />
-    {enter && p > 0.7 && <g opacity={0.5 + 0.4 * Math.sin(t * 3)}><circle cx={140} cy={640} r={7} fill={C.yel} /><circle cx={180} cy={640} r={7} fill={C.yel} /></g>}
-    {cfg.mode === 'shake' && <g opacity={crack}><Ink pts={[[700, 0], [640, 160], [700, 300], [610, 470], [660, 620], [590, 780]]} closed={false} smooth={false} stroke={C.ink} sw={7} amp={1.5} seed={71} />
-      <Ink pts={[[640, 160], [560, 230], [520, 330]]} closed={false} smooth={false} stroke={C.ink} sw={5} amp={1.5} seed={72} /></g>}
-    {/* torch on the floor: cone of pale light */}
-    <defs><linearGradient id="tc" gradientUnits="userSpaceOnUse" x1="820" y1="1600" x2="250" y2="1000"><stop offset="0" stopColor={C.yel} stopOpacity={0.7 * beam} /><stop offset="1" stopColor={C.yel} stopOpacity={0} /></linearGradient></defs>
-    <g filter="url(#bl18)" style={{ mixBlendMode: 'screen' }}><path d="M820,1600 L110,1050 L380,1480 Z" fill="url(#tc)" /></g>
-    <Ink pts={box(790, 1570, 110, 44)} fill={C.b3} sw={6} seed={73} amp={1} />
-    <Shadow dx={-420} dy={80} sk={22} sc={1.5} op={0.5} ox={cx} oy={1500}>{ch({ tint: '#02040a', hands: 'none', children: null })}</Shadow>
-    {ch({})}
-    {enter && <Ink pts={box(doorX, 0, 1080 - doorX + 20, 1500)} smooth={false} fill={C.b1} stroke={C.ink} sw={8} seed={74} amp={1.5} />}
-    <Dark x={540} y={1150} r={1250} a={0.84 - env * 0.05} />
-    <Glow id="g4" x={800} y={1590} r={640} a={0.55 * beam} />
-    <Dust n={cfg.mode === 'shake' ? 70 : 26} a={cfg.mode === 'shake' ? 0.7 : 0.4} color={cfg.mode === 'shake' ? '#9aa0ae' : C.yel} vy={cfg.mode === 'shake' ? 150 : -12} seed={9} op={cfg.mode === 'shake' ? 0.4 + within('rumble') : 1} />
-  </g>);
-};
-
-// ============================================================ the wall clock (scene 7)
-export const ClockShot: React.FC<any> = ({ cfg }) => {
-  const { t, f, p, env } = useFx();
-  const fear = lerp(cfg.fear[0], cfg.fear[1], p) + env * 0.1;
-  const min = ease(p) * 120, hr = 300 + ease(p) * 10, sec = ease(p) * 360 * 28;
-  const R = 330, cx = 540, cy = 800;
-  const hand = (ang: number, len: number, tail: number, w: number, col: string, sd: number) => {
-    const a = (ang - 90) * Math.PI / 180, ca = Math.cos(a), sa = Math.sin(a);
-    return <Ink key={sd} pts={[[cx - ca * tail, cy - sa * tail], [cx + ca * len, cy + sa * len]]} closed={false} smooth={false} stroke={col} sw={w} amp={0.8} seed={sd} />;
-  };
-  const phoneFlash = p > 0.9 ? Math.floor(t * 12) % 2 : 0;
-  return (<g>
-    <rect width="1080" height="1920" fill={C.n1} />
-    {lines(8, (k) => <Ink key={k} pts={[[k * 150, 0], [k * 150 + 3, 1500]]} closed={false} smooth={false} stroke={C.n2} sw={22} op={0.25} amp={1.5} seed={k} />)}
-    <rect y="1500" width="1080" height="420" fill="#1a120c" />
-    <Shadow dx={170} dy={90} sk={-12} sc={1.04} op={0.5} ox={cx} oy={cy}><Ink pts={ell(cx, cy, R + 24, R + 24, 18)} fill="#000" stroke="none" seed={8} /></Shadow>
-    <Ink pts={ell(cx, cy, R + 26, R + 26, 18)} fill={C.b2} sw={9} seed={80} amp={2.5} />
-    <Ink pts={ell(cx, cy, R, R, 18)} fill="#c9c0a0" sw={7} seed={81} amp={1.8} />
-    {lines(12, (k) => { const a = k * Math.PI / 6; const big = k % 3 === 0; return <Ink key={'k' + k} pts={[[cx + Math.sin(a) * R * (big ? 0.78 : 0.85), cy - Math.cos(a) * R * (big ? 0.78 : 0.85)], [cx + Math.sin(a) * R * 0.93, cy - Math.cos(a) * R * 0.93]]} closed={false} smooth={false} stroke={C.ink} sw={big ? 12 : 6} amp={1} seed={k + 82} />; })}
-    {hand(hr, 170, 30, 18, C.ink, 90)}{hand(min, 255, 36, 13, C.ink, 91)}{hand(sec, 285, 50, 5, '#8a3d36', 92)}
-    <circle cx={cx} cy={cy} r={16} fill={C.ink} />
-    <Ink pts={[[cx - 230, cy - 170], [cx - 150, cy - 250], [cx - 60, cy - 285]]} closed={false} stroke="#fff" sw={7} op={0.14} amp={1} seed={95} />
-    <Character x={230} y={1640} s={1.0} fear={fear} look={[0.3, -0.9]} mouth="tremble" hands="hug" lit={0.4} litDir={1} seed={3}>
-      <Ink pts={ell(0, 175, 165, 100, 10)} fill="#8f8b7d" sw={7} seed={96} amp={2} />
-    </Character>
-    <Dark x={540} y={800} r={1250} a={0.82 - env * 0.05} inner={0.3} />
-    <Glow id="g5" x={160} y={300} r={900} a={0.3 + 0.05 * noise(f * 0.2, 4)} />
-    <Glow id="g6" x={230} y={1500} r={380} a={0.35} />
-    {phoneFlash > 0 && <g><Ink pts={box(760, 1680, 110, 170)} fill="#e8dc98" sw={5} seed={97} /><Glow id="g7" x={815} y={1740} r={460} a={0.7} color="232,236,255" /></g>}
-    <Dust n={30} a={0.4} seed={7} />
-  </g>);
-};
-
-// ============================================================ the door (scenes 8, 9, 14b, 15)
-export const DoorShot: React.FC<any> = ({ cfg }) => {
-  const { t, f, p, env, pulse } = useFx();
-  const fear = clamp(lerp(cfg.fear[0], cfg.fear[1], p) + env * 0.1);
-  const kn = pulse('knock', 0.1), rat = pulse('rattle', 0.25);
-  const jx = noise(f * 2.1, 1) * 10 * kn + noise(f * 3, 2) * 3 * rat, jy = noise(f * 2.3, 3) * 5 * kn;
-  const lightA = 0.75 + 0.25 * noise(f * 0.2, 4);
-  const watched = cfg.watch && p > 0.55;
-  const legs: any[] = [];
-  const nL = cfg.mode === 'human' ? 2 : cfg.legs;
-  for (let k = 0; k < nL; k++) {
-    const human = cfg.mode === 'human';
-    const px = human ? 450 + k * 140 + noise(t * 0.5, k) * 6 : 260 + k * (cfg.legs > 2 ? 150 : 260) + noise(t * 0.25 + k * 3, k) * 90 + (Math.floor(t * 0.7 + k) % 2) * 60;
-    const w = human ? 62 : 22 + hash(k) * 14, tall = human ? 1 : 1.9;
-    legs.push(<g key={k}>
-      <Ink pts={[[px, 1472], [px + w, 1472], [px + w * (1.6 + tall * 0.6) + 20, 1760], [px - w * 0.5 + 20, 1760]]} fill={C.ink} stroke="none" op={0.55} amp={2} seed={k + 5} />
-      <Ink pts={box(px, 1450, w, 22)} smooth={false} fill={C.ink} stroke="none" amp={1} seed={k + 9} />
-    </g>);
-  }
-  const ch = (props: any) => <Character x={540} y={1990} s={1.3} fear={fear} look={[0, -0.9]} mouth={fear > 0.8 ? 'tremble' : 'flat'} hands={cfg.hands} lit={0.5} litDir={0} seed={4} tears={cfg.tears ? 0.8 : 0} {...props} />;
-  return (<g>
-    <rect width="1080" height="1920" fill={C.n1} />
-    <g transform={'translate(' + jx + ',' + jy + ')'}>
-      <Ink pts={box(150, 120, 780, 1350)} smooth={false} fill={C.b0} stroke={C.ink} sw={9} seed={100} amp={2} />
-      <Ink pts={box(190, 160, 700, 1290)} smooth={false} fill={C.b1} stroke={C.ink} sw={8} seed={101} amp={2} />
-      {[0, 1].map((c) => [0, 1, 2].map((r) => <g key={c + '-' + r}>
-        <Ink pts={box(250 + c * 360, [230, 650, 1070][r], 220, [340, 340, 320][r])} smooth={false} fill={C.b0} stroke={C.ink} sw={6} seed={c * 3 + r + 110} amp={1.8} />
-        <Ink pts={[[250 + c * 360, [230, 650, 1070][r] + 340], [250 + c * 360, [230, 650, 1070][r]], [470 + c * 360, [230, 650, 1070][r]]]} closed={false} smooth={false} stroke={C.b3} sw={4} op={0.5} seed={c * 3 + r + 120} amp={1} />
-      </g>))}
-      {lines(9, (k) => <Ink key={'g' + k} pts={[[205 + k * 77, 170], [210 + k * 77, 1440]]} closed={false} stroke={C.b0} sw={3} op={0.5} seed={k + 130} amp={2} />)}
-      <circle cx={540} cy={605} r={26} fill={C.yel2} stroke={C.ink} strokeWidth={5} />
-      <circle cx={540} cy={605} r={15} fill={watched ? '#050505' : C.yel} opacity={watched ? 1 : 0.4 + 0.3 * noise(f * 0.2, 2)} />
-      {watched && <ellipse cx={540} cy={605} rx={6} ry={9} fill="#cfd6c0" opacity={0.5 + 0.4 * Math.sin(t * 2)} />}
-      <circle cx={800} cy={760} r={28} fill={C.yel2} stroke={C.ink} strokeWidth={5} /><rect x={796} y={752} width={8} height={22} fill={C.ink} />
-      <g transform={'rotate(' + rat * 28 + ' 800 920)'}><Ink pts={ell(800, 920, 36, 36, 9)} fill={C.yel2} sw={6} seed={140} amp={1} /><circle cx={790} cy={910} r={9} fill="#f4ecc0" opacity={0.6} /></g>
-      <Ink pts={[[870, 430], [900, 470], [930, 430]]} closed={false} stroke={C.yel2} sw={5} seed={141} amp={1} />
-    </g>
-    <rect x={190} y={1450} width={700} height={22} fill={C.yel} opacity={lightA} />
-    <rect y="1472" width="1080" height="448" fill="#1a120c" />
-    <g filter="url(#bl18)" style={{ mixBlendMode: 'screen' }}><path d="M190,1472 L890,1472 L1060,1780 L20,1780 Z" fill={C.yel} opacity={0.35 * lightA} /></g>
-    {legs}
-    {ch({})}
-    <Dark x={540} y={1100} r={1350} a={0.87 - env * 0.05} inner={0.3} />
-    <Glow id="g8" x={540} y={1470} r={760} sy={0.55} a={0.55 * lightA} />
-    <Dust n={40} x0={150} y0={0} w={780} h={1450} a={0.5} vy={30} seed={11} op={0.2 + kn * 2} />
-  </g>);
-};
-
-// ============================================================ curtained window (scenes 10, 11)
-export const WindowShot: React.FC<any> = ({ cfg }) => {
-  const { t, f, p, env, pulse, within } = useFx();
-  const fear = clamp(lerp(cfg.fear[0], cfg.fear[1], p) + env * 0.12);
-  const sirenOn = within('siren') > 0 ? 1 : 0;
-  const beat = 0.5 + 0.5 * Math.sin(t * Math.PI * 2 / 2.2);
-  const alarm = within('caralarm') > 0 ? (Math.floor(t * 5) % 2) : 0;
-  const lightOut = clamp(0.22 + 0.35 * beat * sirenOn + 0.4 * alarm * 0.7 + 0.9 * pulse('crash', 0.18));
-  const figs: any[] = [];
-  for (let k = 0; k < cfg.figs; k++) {
-    const stop = cfg.stop && p > 0.62 && k === 0;
-    const x = stop ? lerp(300 + ((t * 18) % 600), 540, ease((p - 0.62) / 0.1)) : 240 + (((t * 16 + k * 330) % 720));
-    const hx = stop ? noise(t * 0.7, 3) * 30 : Math.sin(t * 1.3 + k) * 10;
-    figs.push(<g key={k} transform={'translate(' + x + ',1260)'} opacity={0.62}>
-      <Ink pts={[[-12, 0], [12, 0], [8, -560], [-8, -560]]} fill="#04040a" stroke="none" amp={2} seed={k + 150} />
-      <Ink pts={ell(hx, -640, 36, 62, 8, 0.2)} fill="#04040a" stroke="none" amp={2} seed={k + 160} />
-      <Ink pts={[[-6, -520], [-110, -250], [-120, -40]]} closed={false} stroke="#04040a" sw={11} amp={3} seed={k + 170} />
-      <Ink pts={[[6, -520], [100, -260], [130, -50]]} closed={false} stroke="#04040a" sw={11} amp={3} seed={k + 180} />
-    </g>);
-  }
-  return (<g>
-    <rect width="1080" height="1920" fill={C.n1} />
-    {lines(8, (k) => <Ink key={k} pts={[[k * 150, 0], [k * 150 + 3, 1340]]} closed={false} smooth={false} stroke={C.n2} sw={22} op={0.25} amp={1.5} seed={k} />)}
-    <rect y="1340" width="1080" height="580" fill="#1a120c" />
-    <Ink pts={box(150, 190, 780, 1110)} smooth={false} fill="#2a2118" stroke={C.b2} sw={30} seed={200} amp={2} />
-    <Ink pts={box(180, 220, 720, 1050)} smooth={false} fill="#34291d" stroke="none" seed={201} amp={2} />
-    <rect x={180} y={220} width={720} height={1050} fill={C.yel} opacity={lightOut * 0.55} style={{ mixBlendMode: 'screen' }} />
-    <g filter="url(#bl8)"><g clipPath="url(#win)">{figs}</g></g>
-    <defs><clipPath id="win"><rect x={180} y={220} width={720} height={1050} /></clipPath></defs>
-    {lines(14, (k) => <Ink key={'c' + k} pts={[[205 + k * 50, 230], [212 + k * 50, 760], [205 + k * 50, 1260]]} closed={false} stroke={C.b0} sw={5} op={0.65} amp={2.5} seed={k + 210} />)}
-    {lines(14, (k) => <Ink key={'l' + k} pts={[[225 + k * 50, 230], [232 + k * 50, 760], [225 + k * 50, 1260]]} closed={false} stroke={C.yel} sw={3} op={lightOut * 0.35} amp={2.5} seed={k + 230} />)}
-    <Ink pts={box(110, 1290, 860, 50)} smooth={false} fill={C.b2} stroke={C.ink} sw={7} seed={250} amp={1.5} />
-    {sirenOn > 0 && lines(3, (k) => { const ph = (t / 2.2 + k / 3) % 1; return <Ink key={'r' + k} pts={ell(540, 740, 220 + ph * 900, 220 + ph * 900, 26)} stroke={C.yel} sw={5} op={0.35 * (1 - ph)} amp={4} seed={k + 260} />; })}
-    <g filter="url(#bl18)" style={{ mixBlendMode: 'screen' }}><path d="M180,1340 L900,1340 L1080,1920 L0,1920 Z" fill={C.yel} opacity={lightOut * 0.22} /></g>
-    <Ink pts={[[535, 1340], [545, 1340], [620, 1920], [470, 1920]]} fill={C.ink} stroke="none" op={0.4} seed={270} amp={2} />
-    <Ink pts={[[180, 1520], [900, 1560], [900, 1620], [180, 1580]]} fill={C.ink} stroke="none" op={0.3} seed={271} amp={2} />
-    <Character x={250} y={1740} s={1.0} fear={fear} look={[0.7, -0.6]} mouth="tremble" hands="hug" lit={0.5 * lightOut} litDir={1} seed={5}>
-      <Ink pts={ell(0, 175, 165, 100, 10)} fill="#8f8b7d" sw={7} seed={96} amp={2} />
-    </Character>
-    <Dark x={540} y={800} r={1300} a={0.86 - env * 0.05 - lightOut * 0.25} inner={0.3} />
-    <Glow id="g9" x={540} y={760} r={640} a={0.5 * lightOut} />
-    <Dust n={30} a={0.4} seed={13} />
-  </g>);
-};
-'''
-FILES["src/scenes.ts"] = r'''// one entry per scene (same order as SCENES in make_video.py)
-const look = (x: number, y: number) => () => [x, y];
-export const SC: any[] = [
-  { shot: 'bed', z: [1.04, 1.12], o: [540, 880], shake: 0.4, fear: [0.1, 0.3] },
-  { shot: 'bed', z: [1.12, 1.22], o: [540, 880], shake: 0.7, fear: [0.4, 0.65] },
-  { shot: 'bed', z: [1.22, 1.36], o: [540, 880], shake: 0.9, fear: [0.65, 0.8] },
-  { shot: 'face', z: [1.04, 1.14], o: [540, 650], shake: 0.4, fear: [0.45, 0.55], phone: 'alert', hands: 'phone', lit: 0.7, mouth: 'flat', mouth2: 'frown', look: (p: number, t: number) => [Math.sin(t * 0.8) * 0.2, 0.8] },
-  { shot: 'bath', mode: 'enter', hands: 'hug', z: [1.04, 1.14], o: [540, 1000], shake: 0.8, fear: [0.5, 0.65] },
-  { shot: 'face', z: [1.06, 1.18], o: [540, 650], shake: 0.4, fear: [0.5, 0.65], phone: 'chat', hands: 'phone', lit: 0.8, mouth: 'flat', mouth2: 'frown', look: (p: number) => [0, 0.8] },
-  { shot: 'face', z: [1.18, 1.32], o: [540, 650], shake: 0.6, fear: [0.65, 0.88], phone: 'chat2', hands: 'phone', lit: 0.8, mouth: 'frown', mouth2: 'tremble', tears: true, look: (p: number, t: number) => [Math.sin(t * 2) * 0.3, 0.7] },
-  { shot: 'clock', z: [1.04, 1.18], o: [540, 800], shake: 0.5, fear: [0.6, 0.8] },
-  { shot: 'door', legs: 2, hands: 'mouth', z: [1.04, 1.14], o: [540, 1200], shake: 0.7, fear: [0.8, 0.92] },
-  { shot: 'door', legs: 4, watch: true, hands: 'mouth', tears: true, z: [1.14, 1.28], o: [540, 1300], shake: 0.8, fear: [0.9, 1.0] },
-  { shot: 'window', figs: 2, z: [1.04, 1.16], o: [540, 800], shake: 1.4, fear: [0.9, 1.0] },
-  { shot: 'window', figs: 3, stop: true, z: [1.16, 1.3], o: [540, 800], shake: 1.6, fear: [0.95, 1.0] },
-  { shot: 'face', z: [1.06, 1.2], o: [540, 650], shake: 0.9, fear: [0.8, 0.95], phone: 'empty', hands: 'phone', lit: 0.8, mouth: 'tremble', tears: true, look: (p: number, t: number) => [Math.sin(t * 3) * 0.2, 0.7] },
-  { shot: 'bath', mode: 'shake', hands: 'ears', z: [1.04, 1.2], o: [540, 1100], shake: 5, fear: [0.95, 1.0] },
-  { shot: 'face', z: [1.1, 1.3], o: [540, 640], shake: 0.9, fear: [0.85, 0.95], hands: 'mouthLate', lit: 0.6, litDir: -1, mouth: 'gasp', tears: true, look: (p: number) => [lerp0(-0.2, 1, p), 0] },
-  { shot: 'door', mode: 'human', legs: 2, hands: 'mouth', tears: true, watch: true, z: [1.06, 1.3], o: [540, 1000], shake: 0.9, fear: [0.9, 1.0] },
-];
-function lerp0(a: number, b: number, t: number) { return a + (b - a) * Math.min(1, t * 3); }
-'''
-FILES["src/Main.tsx"] = r'''import React from 'react';
-import { AbsoluteFill, Img, staticFile, useCurrentFrame } from 'remotion';
-import { A, Fx, makeFx, clamp, lerp, hash, noise } from './lib';
-import { Bed, Face, Bath, ClockShot, DoorShot, WindowShot } from './shots';
-import { SC } from './scenes';
-
-const SHOTS: any = { bed: Bed, face: Face, bath: Bath, clock: ClockShot, door: DoorShot, window: WindowShot };
-
-export const Main: React.FC = () => {
-  const f = useCurrentFrame();
-  const fx = makeFx(f);
-  const cfg = SC[Math.min(fx.i, SC.length - 1)];
-  const Shot = SHOTS[cfg.shot];
-  const sh = (cfg.shake || 0) + 14 * fx.pulse('knock', 0.1) + 16 * fx.pulse('crash', 0.35) + 9 * fx.within('rumble') + 8 * fx.pulse('bang', 0.3);
-  const z = lerp(cfg.z[0], cfg.z[1], fx.p) + 0.03 + 0.03 * fx.pulse('boom', 0.4) + 0.02 * fx.pulse('knock', 0.1);
-  const px = noise(f * 0.012, 1) * 5 + noise(f * 1.9, 2) * sh * 0.9;
-  const py = noise(f * 0.011, 3) * 5 + noise(f * 1.9, 4) * sh * 0.9;
-  const rot = noise(f * 1.3, 5) * sh * 0.04;
-  const last = fx.i === SC.length - 1;
-  const alpha = clamp(Math.min(fx.lf / (fx.i === 0 ? 30 : 9), (fx.len - fx.lf) / (last ? 150 : 7)));
-  const grainX = Math.floor(hash(f) * 256), grainY = Math.floor(hash(f + 77) * 256);
-  const pb = Math.floor(f / 5);
-  return (
-    <Fx.Provider value={fx}>
-      <AbsoluteFill style={{ background: '#02040a' }}>
-        <Img src={staticFile('grain.png')} style={{ display: 'none' }} />
-        <Img src={staticFile('paper.png')} style={{ display: 'none' }} />
-        <div style={{ position: 'absolute', inset: 0, opacity: alpha, transformOrigin: cfg.o[0] + 'px ' + cfg.o[1] + 'px', transform: 'translate(' + px + 'px,' + py + 'px) rotate(' + rot + 'deg) scale(' + z + ')' }}>
-          <svg width={1080} height={1920} viewBox="0 0 1080 1920">
-            <defs>
-              <filter id="bl6"><feGaussianBlur stdDeviation="6" /></filter>
-              <filter id="bl8"><feGaussianBlur stdDeviation="8" /></filter>
-              <filter id="bl18"><feGaussianBlur stdDeviation="18" /></filter>
-            </defs>
-            <Shot cfg={cfg} />
-          </svg>
-        </div>
-        <div style={{ position: 'absolute', inset: 0, background: 'radial-gradient(ellipse at 50% 48%, rgba(0,0,0,0) 36%, rgba(2,4,10,0.74) 100%)' }} />
-        <div style={{ position: 'absolute', inset: 0, backgroundImage: 'url(' + staticFile('paper.png') + ')', backgroundSize: '512px 512px', backgroundPosition: Math.floor(hash(pb) * 512) + 'px ' + Math.floor(hash(pb + 5) * 512) + 'px', mixBlendMode: 'soft-light', opacity: 0.35 }} />
-        <div style={{ position: 'absolute', inset: 0, backgroundImage: 'url(' + staticFile('grain.png') + ')', backgroundPosition: grainX + 'px ' + grainY + 'px', mixBlendMode: 'overlay', opacity: 0.24 }} />
-        <div style={{ position: 'absolute', inset: 0, background: '#000', opacity: 0.05 * (1 + noise(f * 0.6, 9)) }} />
-      </AbsoluteFill>
-    </Fx.Provider>
-  );
-};
-'''
-
-if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        print("\n\nStopped. Everything already rendered is saved - run the script again to resume.")
+# ------------------------------------------------------------------ project / render / assemble
+def write_project(proj, tl):
+    os.makedirs(os.path.join(proj,'src'),exist_ok=True)
+    for name,txt in FILES.items():
+        p=os.path.join(proj,name if name in('package.json','render.js') else os.path.join('src',name))
+        if name=='package.json' and os.path.exists(p): continue
+        open(p,'w',encoding='utf-8',newline='\n').write(txt.lstrip('\n'))
+    open(os.path.join(proj,'src','timeline.json'),'w').write(json.dumps(tl))
+    h=hashlib.md5((json.dumps(tl,sort_keys=True)+''.join(FILES[k] for k in sorted(FILES))).encode()).hexdigest()
+    return h
+def npm_setup(proj, npm):
+    nm=os.path.join(proj,'node_modules','remotion','package.json')
+    if os.path.exists(nm): say("   dependencies already installed"); return
+    say("   npm install (first run only, a few minutes) ...")
+    run([npm,"install","--save-exact","--no-audit","--no-fund","remotion@4","@remotion/cli@4","@remotion/bundler@4","@remotion/renderer@4","react@18","react-dom@18"],cwd=proj,quiet=False)
+    vs={p:json.load(open(os.path.join(proj,'node_modules',*p.split('/'),'package.json')))['version'] for p in ('remotion','@remotion/bundler','@remotion/renderer','@remotion/cli')}
+    if len(set(vs.values()))>1:
+        v=vs['remotion']; say(f"   aligning Remotion packages to {v}")
+        run([npm,"install","--save-exact","--no-audit","--no-fund",*(f"{p}@{v}" for p in ('remotion','@remotion/bundler','@remotion/renderer','@remotion/cli'))],cwd=proj,quiet=False)
+def render(proj, node, chunks_dir, tl, conc):
+    n=math.ceil(tl['totalFrames']/CHUNK); total=tl['totalFrames']; cum=0; t1=time.time(); fresh=0; cur=''
+    pr=subprocess.Popen([node,"render.js","video",str(CHUNK),str(conc),chunks_dir],cwd=proj,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding="utf-8",errors="replace")
+    for line in pr.stdout:
+        line=line.strip()
+        if not line.startswith('{'):
+            if line: say("   "+line[:200])
+            continue
+        o=json.loads(line); ev=o['ev']
+        if ev=='bundle': print(f"\r   bundling scenes {o['p']:3d}%",end='',flush=True)
+        elif ev=='skip': cum+=o['frames']; say(f"   chunk {o['i']+1:2d}/{n} already rendered - skipped")
+        elif ev=='prog':
+            done=cum+o['done']; el=time.time()-t1; sp=(fresh+o['done'])/el if el>1 else 0; eta=(total-done)/sp if sp else 0
+            print(f"\r   chunk {o['i']+1:2d}/{n} {bar(o['done']/o['total'],18)} | video {bar(done/total,24)} | {sp:4.1f} fps | ETA {fmt(eta)}   ",end='',flush=True)
+        elif ev=='done': cum+=o['frames']; fresh+=o['frames']; print(); say(f"   chunk {o['i']+1}/{n} saved  ({cum}/{total} frames, elapsed {fmt(time.time()-T0)})")
+    if pr.wait(): sys.exit("\nRender failed (see messages above). Fix the cause and re-run - finished chunks are kept.")
+def main():
+    ap=argparse.ArgumentParser(); ap.add_argument('--dir',default=DEFAULT_DIR); ap.add_argument('--still',type=int); ap.add_argument('--audio-only',action='store_true'); ap.add_argument('--fresh',action='store_true'); ap.add_argument('--conc',type=int,default=max(1,(os.cpu_count() or 4)//2))
+    a=ap.parse_args(); out=a.dir; audio=os.path.join(out,AUDIO_NAME); TOT=7
+    step(1,TOT,"Checking tools and narration")
+    node,npm,ff=need('node'),need('npm'),need('ffmpeg'); need('ffprobe')
+    if not os.path.exists(audio): sys.exit(f"Narration not found: {audio}")
+    say(f"   node {run([node,'-v']).strip()} | ffmpeg ok | narration {probe_dur(audio):.2f}s | output folder {out}")
+    proj=os.path.join(out,'harun_project'); work=os.path.join(proj,'work'); chunks=os.path.join(work,'chunks'); os.makedirs(chunks,exist_ok=True)
+    step(2,TOT,"Building timeline from the narration (scene cuts, camera and SFX share it)")
+    tl=build_timeline(audio); say(f"   {len(tl['scenes'])} scenes, {tl['totalFrames']} frames @ {FPS} fps ({tl['duration']:.2f}s)")
+    for s in tl['scenes']: say(f"   {s['id']:<10} {s['a']:6.2f}s -> {s['b']:6.2f}s  frames {s['start']:5d}-{s['start']+s['frames']-1:5d}")
+    step(3,TOT,"Writing Remotion project"); h=write_project(proj,tl)
+    hf=os.path.join(work,'build.hash')
+    if a.fresh or not os.path.exists(hf) or open(hf).read()!=h:
+        old=[f for f in os.listdir(chunks)]
+        if old: say(f"   source/timeline changed or --fresh: removing {len(old)} old chunk files")
+        for f in old: os.remove(os.path.join(chunks,f))
+        open(hf,'w').write(h)
+    step(4,TOT,"Installing Remotion (npm)"); npm_setup(proj,npm)
+    if a.still is not None:
+        o=os.path.join(out,f"still_{a.still}.png"); step(5,TOT,f"Rendering still frame {a.still}")
+        subprocess.run([node,"render.js","still",str(a.still),o],cwd=proj,check=True); say(f"   saved {o}"); return
+    step(5,TOT,"Synthesising sound effects + music and mixing under the voice"); mix=build_audio(tl,work,audio)
+    if a.audio_only: say(f"   audio mix: {mix}"); return
+    step(6,TOT,f"Rendering video in {math.ceil(tl['totalFrames']/CHUNK)} resumable chunks ({a.conc} parallel tabs)"); render(proj,node,chunks,tl,a.conc)
+    step(7,TOT,"Joining chunks and muxing audio")
+    parts=sorted(f for f in os.listdir(chunks) if f.endswith('.mp4') and not f.endswith('.part.mp4'))
+    lst=os.path.join(work,'list.txt'); open(lst,'w').write(''.join("file '"+os.path.join(chunks,f).replace('\\','/').replace("'","'\\''")+"'\n" for f in parts))
+    vid=os.path.join(work,'video_only.mp4'); run(["ffmpeg","-y","-v","error","-f","concat","-safe","0","-i",lst,"-c","copy",vid])
+    final=os.path.join(out,'Harun_Final.mp4')
+    run(["ffmpeg","-y","-v","error","-i",vid,"-i",mix,"-map","0:v:0","-map","1:a:0","-c:v","copy","-c:a","aac","-b:a","320k","-t",f"{tl['totalFrames']/FPS:.4f}","-movflags","+faststart",final])
+    say(f"\nDONE  {final}\n   video {probe_dur(vid):.3f}s | audio {probe_dur(mix):.3f}s | 1080x1920 @ {FPS} fps | total time {fmt(time.time()-T0)}")
+if __name__=="__main__": main()
