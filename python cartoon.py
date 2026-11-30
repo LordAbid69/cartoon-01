@@ -71,6 +71,19 @@ def bar(done, total, label="", width=30):
     sys.stdout.flush()
     if done >= total: print()
 
+def make_json_safe(obj):
+    """Convert NumPy values nested in timeline data to built-in Python types."""
+    if isinstance(obj, dict):
+        return {make_json_safe(k): make_json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [make_json_safe(v) for v in obj]
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, np.generic):
+        return obj.item()
+    return obj
+
+
 def ensure(pkg, mod=None):
     try:
         importlib.import_module(mod or pkg)
@@ -703,7 +716,7 @@ def main():
     (proj / "src").mkdir(parents=True, exist_ok=True)
     files = {"package.json": PKG, "render.mjs": RENDER_MJS, "src/index.jsx": INDEX_JSX,
              "src/Root.jsx": ROOT_JSX, "src/Video.jsx": VIDEO_JSX,
-             "src/timeline.json": json.dumps(tl, separators=(",", ":"))}
+             "src/timeline.json": json.dumps(make_json_safe(tl), separators=(",", ":"))}
     for name, txt in files.items():
         pf = proj / name
         if not pf.exists() and name == "package.json" or name != "package.json":
