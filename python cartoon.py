@@ -230,7 +230,7 @@ const hairFront = (st, col) => {
   if (st === 'side') return (<g><path d="M-80 -10 C-96 -104 -30 -134 24 -130 C78 -126 100 -88 80 -10 C72 -50 44 -72 6 -68 C-28 -66 -60 -48 -80 -10Z" {...P} /><path d="M6 -68 C-6 -90 -30 -110 -50 -116" stroke={C.ink} strokeWidth="4" fill="none" strokeLinecap="round" /><path d="M-30 -112 C0 -124 40 -120 62 -100" stroke="#4a4552" strokeWidth="5" fill="none" strokeLinecap="round" opacity=".6" /></g>);
   if (st === 'long') return (<g>
     <path d="M-80 -8 C-94 -102 94 -102 80 -8 C72 -42 50 -68 6 -78 C-36 -68 -64 -42 -80 -8Z" {...P} />
-    <path d="M-80 -8 C-90 40 -84 92 -66 128 C-74 68 -70 22 -62 -10Z" {...P} /><path d="M80 -8 C90 40 84 92 66 128 C74 68 70 22 62 -10Z" {...P} />
+    <path d="M-80 -8 C-90 30 -84 70 -68 98 C-74 56 -70 20 -62 -10Z" {...P} /><path d="M80 -8 C90 30 84 70 68 98 C74 56 70 20 62 -10Z" {...P} /><g><path d="M-66 80 Q-98 150 -82 224 Q-74 280 -88 322" stroke={C.ink} strokeWidth="44" fill="none" strokeLinecap="round" /><path d="M-66 80 Q-98 150 -82 224 Q-74 280 -88 322" stroke={col} strokeWidth="32" fill="none" strokeLinecap="round" />{[[-80, 120], [-88, 164], [-86, 208], [-80, 252], [-84, 296]].map(([bx, by], i) => <path key={i} d={'M' + (bx - 15) + ' ' + (by - 8) + ' L' + (bx + 15) + ' ' + (by + 8)} stroke={C.ink} strokeWidth="4" strokeLinecap="round" />)}<circle cx="-88" cy="326" r="14" fill="#d96a85" stroke={C.ink} strokeWidth="4" /></g>
     <path d="M6 -78 C-14 -60 -30 -40 -44 -20" stroke="#4a3a44" strokeWidth="4" fill="none" strokeLinecap="round" opacity=".7" />
     <g transform="translate(-54 -64)"><g fill="#d96a85" stroke={C.ink} strokeWidth="4">{[0, 72, 144, 216, 288].map((a) => <circle key={a} cx={Math.cos(a * Math.PI / 180) * 12} cy={Math.sin(a * Math.PI / 180) * 12} r="10" />)}</g><circle r="7" fill={C.yellow} stroke={C.ink} strokeWidth="3" /></g></g>);
   if (st === 'crop') return <path d="M-79 -20 C-84 -96 84 -96 79 -20 C62 -50 -62 -50 -79 -20Z" {...P} />;
@@ -274,10 +274,12 @@ const Char = (p) => {
         {bandage && <g><rect x={hx - 26 * b} y="-124" width={52 * b} height="78" rx="10" fill={C.white} stroke={C.ink} strokeWidth="6" /><line x1={hx - 26 * b} y1="-96" x2={hx + 26 * b} y2="-84" stroke={C.ink} strokeWidth="4" /><line x1={hx - 26 * b} y1="-70" x2={hx + 26 * b} y2="-58" stroke={C.ink} strokeWidth="4" /></g>}</g></g>);
   }
   const torso = fem ? (<g>
-    <path d={'M' + (-ws) + ' -336 Q0 -364 ' + ws + ' -336 L' + (ws * .78) + ' -250 Q' + (ws * .9) + ' -170 ' + (ws * 1.38) + ' -86 Q0 -62 ' + (-ws * 1.38) + ' -86 Q' + (-ws * .9) + ' -170 ' + (-ws * .78) + ' -250Z'} fill={col(d.top)} stroke={C.ink} strokeWidth="8" strokeLinejoin="round" />
-    <path d={'M' + (ws * .2) + ' -350 L' + ws + ' -336 L' + (ws * .78) + ' -250 Q' + (ws * .9) + ' -170 ' + (ws * 1.38) + ' -86 L' + (ws * .2) + ' -80Z'} fill="#000" opacity=".18" />
-    {!sil && <g><path d={'M' + (-ws * .95) + ' -332 L' + (-ws * .5) + ' -354 L' + (ws * 1.05) + ' -170 L' + (ws * .55) + ' -140Z'} fill="#efe3b0" stroke={C.ink} strokeWidth="6" strokeLinejoin="round" />
-      <path d={'M' + (-ws * .6) + ' -340 L' + (ws * .75) + ' -165'} stroke="#c9b676" strokeWidth="4" fill="none" strokeDasharray="10 8" /></g>}
+    <path d={'M' + (-ws) + ' -336 Q0 -364 ' + ws + ' -336 L' + (ws * .62) + ' -240 Q' + (ws * .8) + ' -160 ' + (ws * 1.2) + ' -84 Q0 -66 ' + (-ws * 1.2) + ' -84 Q' + (-ws * .8) + ' -160 ' + (-ws * .62) + ' -240Z'} fill={col(d.top)} stroke={C.ink} strokeWidth="8" strokeLinejoin="round" />
+    <path d={'M' + (-ws * 1.17) + ' -102 Q0 -84 ' + (ws * 1.17) + ' -102'} stroke={col('#f3e3a3')} strokeWidth="9" fill="none" />
+    <path d="M-26 -352 Q0 -320 26 -352Z" fill={col(d.sk)} stroke={C.ink} strokeWidth="5" strokeLinejoin="round" />
+    <path d={'M' + (-ws * 1.04) + ' -334 Q0 -296 ' + (ws * 1.04) + ' -334 L' + (ws * .96) + ' -308 Q0 -270 ' + (-ws * .96) + ' -308Z'} fill={col('#efe3b0')} stroke={C.ink} strokeWidth="6" strokeLinejoin="round" />
+    <path d={'M' + (-ws * .92) + ' -312 L' + (-ws * .5) + ' -296 L' + (-ws * .64) + ' -140 L' + (-ws * 1.04) + ' -150Z'} fill={col('#efe3b0')} stroke={C.ink} strokeWidth="6" strokeLinejoin="round" />
+    <path d={'M' + (ws * .92) + ' -312 L' + (ws * .5) + ' -296 L' + (ws * .64) + ' -140 L' + (ws * 1.04) + ' -150Z'} fill={col('#efe3b0')} stroke={C.ink} strokeWidth="6" strokeLinejoin="round" />
   </g>) : (<g>
     <path d={'M' + (-ws) + ' -338 Q0 -372 ' + ws + ' -338 L' + ww + ' -196 Q0 -180 ' + (-ww) + ' -196Z'} fill={col(d.top)} stroke={C.ink} strokeWidth="8" strokeLinejoin="round" />
     <path d={'M' + (ws * .25) + ' -352 L' + ws + ' -338 L' + ww + ' -196 Q' + (ww * .3) + ' -186 ' + (ww * .25) + ' -196Z'} fill="#000" opacity=".2" />
@@ -293,13 +295,13 @@ const Char = (p) => {
       {m > .25 && <path d={'M' + (-mw * .7) + ' ' + (my - mc * 5 + 3) + ' Q0 ' + (my - mc * 7 + 2) + ' ' + (mw * .7) + ' ' + (my - mc * 5 + 3) + ' L' + (mw * .6) + ' ' + (my - mc * 5 + 12) + ' Q0 ' + (my - mc * 7 + 10) + ' ' + (-mw * .6) + ' ' + (my - mc * 5 + 12) + 'Z'} fill="#f3efe3" />}
       <ellipse cx="0" cy={my + o * .55} rx={mw * .45} ry={Math.max(2, o * .2)} fill="#c4585f" /></g>);
   const eyes = [-1, 1].map((sx) => {
-    const cx = sx * (fem ? 30 : 32), rx = fem ? 17 : 19, ry = Math.max(2.5, 22 * e.eo * blink * (fem ? 1.1 : 1)), px = cx + look[0] * 8, py = 2 + look[1] * Math.min(6, Math.max(0, ry - 5));
+    const cx = sx * (fem ? 30 : 32), rx = fem ? 15 : 19, ry = Math.max(2.5, 22 * e.eo * blink * (fem ? 1.1 : 1)), px = cx + look[0] * 8, py = 2 + look[1] * Math.min(6, Math.max(0, ry - 5));
     const by = -34 + e.bh, ba = e.ba * .45;
     return (<g key={sx}><ellipse cx={cx} cy="2" rx={rx} ry={ry} fill="#f6f3ea" stroke={C.ink} strokeWidth="6" />
       {ry > 6 && (fx === 'heart' ? <path d={HEART} transform={'translate(' + cx + ' 6) scale(' + (1.1 + Math.sin(f * .3) * .12) + ')'} fill="#c0392b" stroke={C.ink} strokeWidth="3" />
         : fx === 'star' ? <polygon points={STAR} transform={'translate(' + cx + ' 2) scale(' + (1 + Math.sin(f * .25) * .1) + ') rotate(' + (f * 3) + ')'} fill="#f3d36a" stroke={C.ink} strokeWidth="2.5" />
         : <g><circle cx={px} cy={py} r={Math.min(9 * e.ps, ry - 1.5)} fill={C.ink} /><circle cx={px - 3} cy={py - 3} r="2.8" fill="#fff" /></g>)}
-      {fem && !sil && ry > 6 && <path d={'M' + (cx + sx * rx) + ' -2 l' + (sx * 11) + ' -10 M' + (cx + sx * rx) + ' 6 l' + (sx * 14) + ' -4 M' + (cx + sx * (rx - 7)) + ' ' + (2 - ry) + ' l' + (sx * 5) + ' -9'} stroke={C.ink} strokeWidth="5" strokeLinecap="round" fill="none" />}
+      {fem && !sil && ry > 6 && <g stroke={C.ink} strokeLinecap="round" fill="none"><path d={'M' + (cx - rx) + ' 0 Q' + cx + ' ' + (2 - ry - 6) + ' ' + (cx + rx) + ' 0'} strokeWidth="10" /><path d={'M' + (cx + sx * rx) + ' -2 l' + (sx * 16) + ' -12 M' + (cx + sx * rx) + ' 6 l' + (sx * 18) + ' -4 M' + (cx + sx * (rx - 8)) + ' ' + (2 - ry) + ' l' + (sx * 8) + ' -14'} strokeWidth="6" /></g>}
       {!sil && <line x1={sx * 14} y1={by + ba} x2={sx * 50} y2={by - ba} stroke={C.ink} strokeWidth={fem ? 6 : 9} strokeLinecap="round" />}
       {e.tear > .05 && <g opacity={e.tear}><rect x={cx - 6} y="22" width="12" height={52 + Math.sin(f * .4 + sx) * 12} rx="6" fill="#9fd3ea" stroke={C.ink} strokeWidth="3" /><ellipse cx={cx} cy={78 + Math.sin(f * .4 + sx) * 12} rx="14" ry="10" fill="#9fd3ea" stroke={C.ink} strokeWidth="3" /></g>}
       {d.specs ? <circle cx={cx} cy="2" r="27" fill="rgba(255,255,255,.1)" stroke={C.ink} strokeWidth="6" /> : null}</g>);
@@ -316,12 +318,12 @@ const Char = (p) => {
         {crutch && <g><line x1={bw + 16} y1="-325" x2={bw + 90} y2="-6" stroke={C.ink} strokeWidth="22" strokeLinecap="round" /><line x1={bw + 16} y1="-325" x2={bw + 90} y2="-6" stroke="#a77b4d" strokeWidth="11" strokeLinecap="round" /><line x1={bw - 6} y1="-326" x2={bw + 40} y2="-318" stroke={C.ink} strokeWidth="22" strokeLinecap="round" /><line x1={bw - 6} y1="-326" x2={bw + 40} y2="-318" stroke="#a77b4d" strokeWidth="11" strokeLinecap="round" /></g>}
         <Limb a={[0, -358]} b={[0, -392]} w={(fem ? 30 : 40) * Math.min(b, 1.3)} col={col(d.sk)} />
         <g transform={'translate(0 ' + (-440 + br) + ') rotate(' + headT + ') scale(' + d.hd + ')'}>
-          {d.hair === 'long' && <path d="M-86 -14 C-128 120 -112 236 -62 256 L62 256 C112 236 128 120 86 -14Z" fill={col(d.hc)} stroke={C.ink} strokeWidth="8" strokeLinejoin="round" />}
+          {d.hair === 'long' && <path d="M-84 -14 C-100 60 -86 100 -50 112 L50 112 C86 100 100 60 84 -14Z" fill={col(d.hc)} stroke={C.ink} strokeWidth="8" strokeLinejoin="round" />}
           <ellipse cx={-earX} cy="6" rx="12" ry="20" fill={col(d.sk)} stroke={C.ink} strokeWidth="6" /><ellipse cx={earX} cy="6" rx="12" ry="20" fill={col(d.sk)} stroke={C.ink} strokeWidth="6" />
           {fem && !sil && [-1, 1].map((sg) => <g key={sg}><circle cx={sg * earX} cy="30" r="7" fill="#e8c14f" stroke={C.ink} strokeWidth="3" /><circle cx={sg * earX} cy="46" r="5" fill="#e8c14f" stroke={C.ink} strokeWidth="3" /></g>)}
           {fem ? <path d="M-68 -10 C-70 -70 -40 -88 0 -88 C40 -88 70 -70 68 -10 C66 50 36 90 0 92 C-36 90 -66 50 -68 -10Z" fill={col(d.sk)} stroke={C.ink} strokeWidth="8" strokeLinejoin="round" />
             : <ellipse cx="0" cy="0" rx="76" ry="88" fill={col(d.sk)} stroke={C.ink} strokeWidth="8" />}
-          <path d="M34 -84 C86 -56 86 50 34 86 C62 40 62 -40 34 -84Z" fill="#000" opacity=".14" transform={fem ? 'scale(.86 1)' : undefined} />
+          {!fem && <path d="M34 -84 C86 -56 86 50 34 86 C62 40 62 -40 34 -84Z" fill="#000" opacity=".14" />}
           {beard}
           {!sil && d.lines ? <path d="M-42 26 Q-50 44 -40 62 M42 26 Q50 44 40 62 M-34 -52 Q0 -60 34 -52" stroke={C.ink} strokeWidth="3.5" fill="none" strokeLinecap="round" opacity=".45" /> : null}
           {!sil && <g>
@@ -334,8 +336,8 @@ const Char = (p) => {
           {hp && !sil && <g><path d="M-86 -6 C-96 -138 96 -138 86 -6" fill="none" stroke={C.ink} strokeWidth="20" strokeLinecap="round" /><path d="M-86 -6 C-96 -138 96 -138 86 -6" fill="none" stroke="#3a3f4d" strokeWidth="10" strokeLinecap="round" />
             {[-1, 1].map((sg) => <rect key={sg} x={sg > 0 ? 72 : -106} y="-30" width="34" height="68" rx="15" fill="#2b2f3a" stroke={C.ink} strokeWidth="6" />)}</g>}
           {!sil && e.sw > .05 && [64, -64].map((px, i) => <path key={i} transform={'translate(' + px + ' ' + (-50 + ((sy + i * 30) % 70)) + ')'} d="M0 -14 C10 0 8 12 0 12 C-8 12 -10 0 0 -14Z" fill="#bfe3f2" stroke={C.ink} strokeWidth="3" opacity={e.sw * (1 - ((sy + i * 30) % 70) / 70)} />)}
-          {e.vein > .05 && <g opacity={e.vein} transform={'translate(50 -66) scale(' + (1 + Math.sin(f * .4) * .15) + ')'}><path d="M-9 0 L9 0 M0 -9 L0 9" stroke="#a83232" strokeWidth="5" strokeLinecap="round" /></g>}
-          {e.steam > .05 && [-1, 1].map((sg) => [0, 1, 2].map((i) => { const q = ((f * 2 + i * 20) % 60) / 60; return <circle key={sg + '-' + i} cx={sg * (92 + q * 14)} cy={-10 - q * 80} r={10 + q * 16} fill={C.white} stroke={C.ink} strokeWidth="3" opacity={(1 - q) * e.steam} />; }))}
+          {!sil && e.vein > .05 && <g opacity={e.vein} transform={'translate(50 -66) scale(' + (1 + Math.sin(f * .4) * .15) + ')'}><path d="M-9 0 L9 0 M0 -9 L0 9" stroke="#a83232" strokeWidth="5" strokeLinecap="round" /></g>}
+          {!sil && e.steam > .05 && [-1, 1].map((sg) => [0, 1, 2].map((i) => { const q = ((f * 2 + i * 20) % 60) / 60; return <circle key={sg + '-' + i} cx={sg * (92 + q * 14)} cy={-10 - q * 80} r={10 + q * 16} fill={C.white} stroke={C.ink} strokeWidth="3" opacity={(1 - q) * e.steam} />; }))}
         </g>
       </g>
     </g>);
@@ -602,7 +604,7 @@ const S2 = ({f, si, sf, sl, sp, amp}) => {
   const g = 1.6 + sp * .3;
   return [<g><Cm f={f} c={{x0: 520, y0: 1000, z0: 1, x1: 470, y1: 900, z1: 1.35, k: sp}}><GirlRoom f={f} lamp={.4} />
     <Char k="dad" sil x={760} y={1560} s={g * 1.15} flip ex="angry" f={f} seed={7} /><Char k="girl" sil x={200} y={1560} s={g} ex="angry" f={f} seed={8} />
-    <Char k="girl" x={480} y={1440} s={1.6} phone ex="nervous" mo={amp} look={[1, .3]} f={f} armR={[40, 95]} seed={5} /></Cm><Light w={{dark: .6, drama: .4}} f={f} /></g>, false];
+    <Char k="girl" x={480} y={1440} s={1.6} phone ex="nervous" mo={amp} look={[1, .3]} f={f} armR={[40, 95]} seed={5} /></Cm><Light w={{dark: .6}} f={f} /></g>, false];
 };
 const S3 = ({f, si, sp, amp}) => {
   if (si === 0) { const q = clamp((sp - .72) / .25); return [<g><Cm f={f} c={{x0: 540, y0: 1100, z0: 1, x1: 540, y1: 930, z1: 1.55, k: sp}}><Bedroom f={f} lamp={.4} />
