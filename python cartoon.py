@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-make_cartoon.py  -  Remotion 2D cartoon (1080x1920, 60 fps) driven 100% by Elevenlabs.mp3
+make_cartoon.py  -  Remotion 2D PODCAST cartoon (1080x1920, 60 fps) driven 100% by Elevenlabs.mp3
 
     pip install numpy
     (Node.js 18+ and npm must be installed; everything else is installed automatically)
@@ -9,6 +9,10 @@ make_cartoon.py  -  Remotion 2D cartoon (1080x1920, 60 fps) driven 100% by Eleve
     python make_cartoon.py --analyze-only  # print the audio -> scene sync table and stop
     python make_cartoon.py --fresh         # wipe saved renders and start over
     python make_cartoon.py --chunk 480 --concurrency 4
+
+Format
+  Podcast studio: the narrator (young guy, ~22) tells his story to Russel bhai (30-35, beard, full hair).
+  Story scenes play as flashbacks with Russel's live reaction in a corner bubble.
 
 Pipeline
   1 preflight + Remotion project files   4 sound design + voice-priority mix
@@ -196,18 +200,21 @@ const EXD = {
   nervous: {ba: -14, bh: -6, eo: 1.1, mc: -.25, mw: .8, sw: 1, ps: .7}, shock: {ba: -12, bh: -20, eo: 1.5, mc: -.2, mw: .5, sw: 1, ps: .4, mo: .75},
   regret: {ba: -22, bh: -4, eo: .7, mc: -1, mw: 1.2, ps: 1.1, tear: 1}, smug: {ba: 10, bh: -2, eo: .62, mc: .75, mw: .95},
   awe: {ba: -10, bh: -14, eo: 1.3, mc: .5, ps: 1.2, mo: .5, bl: .4}, sad: {ba: -18, bh: -2, eo: .8, mc: -.8, mw: .9},
+  laugh: {ba: -8, bh: -8, eo: .42, mc: 1, mw: 1.3, bl: .6, ps: 1},
 };
 const EXP = {}; Object.keys(EXD).forEach((k) => { EXP[k] = {...EX0, ...EXD[k]}; });
 const mixE = (a, b, k) => { const o = {}; for (const key in a) o[key] = a[key] + (b[key] - a[key]) * k; return o; };
 
 // ---------------------------------------------------------------- characters
+// hero = the narrator two years ago, nar = the same guy on the podcast (young, ~22), rus = Russel bhai (30-35, full hair, short beard)
 const KD = {
   hero: {sk: '#c8997b', top: '#16233f', pants: '#3b3f48', shoe: '#2b2624', hair: 'messy', hc: '#17141a', b: 1, hd: 1, beard: 0, specs: 0},
-  old: {sk: '#b98c6f', top: '#6b4f3a', pants: '#2f3239', shoe: '#2b2624', hair: 'messyG', hc: '#17141a', b: 1, hd: 1.02, beard: 1, specs: 1},
-  girl: {sk: '#d4ab8f', top: '#f3e3a3', pants: '#16233f', shoe: '#5a4636', hair: 'long', hc: '#1b1319', b: .86, hd: 1, beard: 0, specs: 0},
+  nar: {sk: '#c8997b', top: '#6b4f3a', pants: '#2f3239', shoe: '#2b2624', hair: 'messy', hc: '#17141a', b: 1, hd: 1, beard: 0, specs: 0},
+  rus: {sk: '#bf9072', top: '#3f4f63', pants: '#2c3038', shoe: '#2b2624', hair: 'side', hc: '#17141a', b: 1.12, hd: 1.03, beard: 3, specs: 0, lines: 1},
+  girl: {sk: '#dcb698', top: '#a64b6a', pants: '#2a3350', shoe: '#5a4636', hair: 'long', hc: '#1b1319', b: .86, hd: 1, beard: 0, specs: 0, fem: 1},
   fa: {sk: '#bf9072', top: '#7a5a3f', pants: '#2c3038', shoe: '#2b2624', hair: 'curly', hc: '#1d1a1f', b: 1.05, hd: 1, beard: 0, specs: 0},
   fb: {sk: '#d0a283', top: '#5e6470', pants: '#1f2a44', shoe: '#2b2624', hair: 'crop', hc: '#201c22', b: .95, hd: 1, beard: 0, specs: 0},
-  rus: {sk: '#c09373', top: '#5e6470', pants: '#2c3038', shoe: '#2b2624', hair: 'crop', hc: '#1d1a1f', b: 1.1, hd: 1, beard: 1, specs: 0},
+  dad: {sk: '#c09373', top: '#5e6470', pants: '#2c3038', shoe: '#2b2624', hair: 'crop', hc: '#1d1a1f', b: 1.1, hd: 1, beard: 1, specs: 0},
   bb1: {sk: '#b88567', top: '#2d3038', pants: '#262a33', shoe: '#1b1a1f', hair: 'bald', hc: '#000', b: 1.75, hd: .78, beard: 2, specs: 0, tank: 1},
   bb2: {sk: '#a9795c', top: '#6b4f3a', pants: '#2b2f3a', shoe: '#1b1a1f', hair: 'crop', hc: '#111', b: 1.7, hd: .8, beard: 1, specs: 0, tank: 1},
   bb3: {sk: '#c19272', top: '#16233f', pants: '#262a33', shoe: '#1b1a1f', hair: 'crop', hc: '#0d0d10', b: 1.85, hd: .76, beard: 2, specs: 0, tank: 1},
@@ -219,8 +226,13 @@ const Limb = ({a, b, w, col}) => (<g><line x1={a[0]} y1={a[1]} x2={b[0]} y2={b[1
 
 const hairFront = (st, col) => {
   const P = {fill: col, stroke: C.ink, strokeWidth: 8, strokeLinejoin: 'round'};
-  if (st === 'messy' || st === 'messyG') return (<g><path d="M-80 -8 C-96 -96 -46 -126 0 -122 C52 -126 96 -92 80 -8 C74 -46 44 -70 12 -62 C-8 -82 -52 -66 -80 -8Z" {...P} /><path d="M-52 -96 L-70 -128 L-34 -108Z M-6 -116 L-4 -150 L22 -114Z M40 -104 L66 -130 L66 -92Z" {...P} />{st === 'messyG' && <g fill="#a6a6ae" stroke={C.ink} strokeWidth="3"><ellipse cx="-74" cy="-30" rx="9" ry="22" /><ellipse cx="74" cy="-30" rx="9" ry="22" /></g>}</g>);
-  if (st === 'long') return <path d="M-80 -14 C-84 -108 84 -108 80 -14 C60 -62 14 -76 -20 -66 C-40 -62 -66 -44 -80 -14Z" {...P} />;
+  if (st === 'messy') return (<g><path d="M-80 -8 C-96 -96 -46 -126 0 -122 C52 -126 96 -92 80 -8 C74 -46 44 -70 12 -62 C-8 -82 -52 -66 -80 -8Z" {...P} /><path d="M-52 -96 L-70 -128 L-34 -108Z M-6 -116 L-4 -150 L22 -114Z M40 -104 L66 -130 L66 -92Z" {...P} /></g>);
+  if (st === 'side') return (<g><path d="M-80 -10 C-96 -104 -30 -134 24 -130 C78 -126 100 -88 80 -10 C72 -50 44 -72 6 -68 C-28 -66 -60 -48 -80 -10Z" {...P} /><path d="M6 -68 C-6 -90 -30 -110 -50 -116" stroke={C.ink} strokeWidth="4" fill="none" strokeLinecap="round" /><path d="M-30 -112 C0 -124 40 -120 62 -100" stroke="#4a4552" strokeWidth="5" fill="none" strokeLinecap="round" opacity=".6" /></g>);
+  if (st === 'long') return (<g>
+    <path d="M-80 -8 C-94 -102 94 -102 80 -8 C72 -42 50 -68 6 -78 C-36 -68 -64 -42 -80 -8Z" {...P} />
+    <path d="M-80 -8 C-90 40 -84 92 -66 128 C-74 68 -70 22 -62 -10Z" {...P} /><path d="M80 -8 C90 40 84 92 66 128 C74 68 70 22 62 -10Z" {...P} />
+    <path d="M6 -78 C-14 -60 -30 -40 -44 -20" stroke="#4a3a44" strokeWidth="4" fill="none" strokeLinecap="round" opacity=".7" />
+    <g transform="translate(-54 -64)"><g fill="#d96a85" stroke={C.ink} strokeWidth="4">{[0, 72, 144, 216, 288].map((a) => <circle key={a} cx={Math.cos(a * Math.PI / 180) * 12} cy={Math.sin(a * Math.PI / 180) * 12} r="10" />)}</g><circle r="7" fill={C.yellow} stroke={C.ink} strokeWidth="3" /></g></g>);
   if (st === 'crop') return <path d="M-79 -20 C-84 -96 84 -96 79 -20 C62 -50 -62 -50 -79 -20Z" {...P} />;
   if (st === 'curly') return (<g {...P}>{[-60, -30, 0, 30, 60].map((x, i) => <circle key={i} cx={x} cy={-72 + Math.abs(x) * .35} r={30} />)}<path d="M-78 -18 C-70 -60 70 -60 78 -18 C60 -44 -60 -44 -78 -18Z" /></g>);
   return null;
@@ -228,8 +240,9 @@ const hairFront = (st, col) => {
 
 const Char = (p) => {
   const {k = 'hero', x = 0, y = 0, s = 1, flip = false, ex = 'neutral', ex2 = null, ek = 0, mo = 0, look = [0, 0], f = 0, armL = [8, 6], armR = [8, 6],
-    walk = null, lean = 0, sit = false, crutch = false, bandage = false, phone = false, fx = null, seed = 1, op = 1, rot = 0, sil = false, bandHead = false, sq = 1, tilt = 0} = p;
+    walk = null, lean = 0, sit = false, crutch = false, bandage = false, phone = false, fx = null, seed = 1, op = 1, rot = 0, sil = false, bandHead = false, sq = 1, tilt = 0, hp = false} = p;
   const d = KD[k], e = mixE(EXP[ex], EXP[ex2 || ex], ease(ek));
+  const fem = !!d.fem, af = fem ? .8 : 1;
   const col = (c) => (sil ? '#07080d' : c);
   const b = d.b, bw = 62 * b, hx = bw * .45, ab = b > 1.3 ? 1.45 : 1;
   const bp = (f + seed * 77) % 210, blink = bp < 9 ? Math.max(.08, Math.abs(bp - 4.5) / 4.5) : 1;
@@ -245,8 +258,8 @@ const Char = (p) => {
     const sx = sg * (bw + 4), sy = -330;
     const x1 = sx + sg * 95 * Math.sin(rad(a[0])), y1 = sy + 95 * Math.cos(rad(a[0]));
     const x2 = x1 + sg * 90 * Math.sin(rad(a[0] + a[1])), y2 = y1 + 90 * Math.cos(rad(a[0] + a[1]));
-    return (<g><Limb a={[sx, sy]} b={[x1, y1]} w={36 * ab} col={col(d.tank ? d.sk : d.top)} /><Limb a={[x1, y1]} b={[x2, y2]} w={30 * ab} col={col(d.sk)} />
-      <circle cx={x2} cy={y2} r={19 * ab} fill={col(d.sk)} stroke={C.ink} strokeWidth="7" />
+    return (<g><Limb a={[sx, sy]} b={[x1, y1]} w={36 * ab * af} col={col(d.tank ? d.sk : d.top)} /><Limb a={[x1, y1]} b={[x2, y2]} w={30 * ab * af} col={col(d.sk)} />
+      <circle cx={x2} cy={y2} r={19 * ab * af} fill={col(d.sk)} stroke={C.ink} strokeWidth="7" />
       {showPhone && <g transform={'translate(' + x2 + ' ' + (y2 - 20) + ')'}><rect x="-24" y="-44" width="48" height="84" rx="9" fill="#0e0f14" stroke={C.ink} strokeWidth="5" /><rect x="-18" y="-36" width="36" height="66" rx="5" fill="#f3e3a3" opacity=".9" /></g>}</g>);
   };
   const shoe = (cx) => <ellipse cx={cx} cy={-12} rx={34 * Math.sqrt(b)} ry="15" fill={col(d.shoe)} stroke={C.ink} strokeWidth="7" />;
@@ -260,49 +273,66 @@ const Char = (p) => {
       <g transform={'rotate(' + (-swg) + ' ' + hx + ' -200)'}><Limb a={[hx, -200]} b={[hx, -26]} w={44 * b} col={col(d.pants)} />{shoe(hx + 10)}
         {bandage && <g><rect x={hx - 26 * b} y="-124" width={52 * b} height="78" rx="10" fill={C.white} stroke={C.ink} strokeWidth="6" /><line x1={hx - 26 * b} y1="-96" x2={hx + 26 * b} y2="-84" stroke={C.ink} strokeWidth="4" /><line x1={hx - 26 * b} y1="-70" x2={hx + 26 * b} y2="-58" stroke={C.ink} strokeWidth="4" /></g>}</g></g>);
   }
-  const beard = d.beard ? <path d="M-74 8 C-80 92 80 92 74 8 C60 40 40 40 0 38 C-40 40 -60 40 -74 8Z" fill="#17141a" opacity={d.beard === 2 ? .95 : .45} /> : null;
-  const mw = 26 * e.mw, my = 50, mc = e.mc, o = 4 + m * 36;
+  const torso = fem ? (<g>
+    <path d={'M' + (-ws) + ' -336 Q0 -364 ' + ws + ' -336 L' + (ws * .78) + ' -250 Q' + (ws * .9) + ' -170 ' + (ws * 1.38) + ' -86 Q0 -62 ' + (-ws * 1.38) + ' -86 Q' + (-ws * .9) + ' -170 ' + (-ws * .78) + ' -250Z'} fill={col(d.top)} stroke={C.ink} strokeWidth="8" strokeLinejoin="round" />
+    <path d={'M' + (ws * .2) + ' -350 L' + ws + ' -336 L' + (ws * .78) + ' -250 Q' + (ws * .9) + ' -170 ' + (ws * 1.38) + ' -86 L' + (ws * .2) + ' -80Z'} fill="#000" opacity=".18" />
+    {!sil && <g><path d={'M' + (-ws * .95) + ' -332 L' + (-ws * .5) + ' -354 L' + (ws * 1.05) + ' -170 L' + (ws * .55) + ' -140Z'} fill="#efe3b0" stroke={C.ink} strokeWidth="6" strokeLinejoin="round" />
+      <path d={'M' + (-ws * .6) + ' -340 L' + (ws * .75) + ' -165'} stroke="#c9b676" strokeWidth="4" fill="none" strokeDasharray="10 8" /></g>}
+  </g>) : (<g>
+    <path d={'M' + (-ws) + ' -338 Q0 -372 ' + ws + ' -338 L' + ww + ' -196 Q0 -180 ' + (-ww) + ' -196Z'} fill={col(d.top)} stroke={C.ink} strokeWidth="8" strokeLinejoin="round" />
+    <path d={'M' + (ws * .25) + ' -352 L' + ws + ' -338 L' + ww + ' -196 Q' + (ww * .3) + ' -186 ' + (ww * .25) + ' -196Z'} fill="#000" opacity=".2" />
+    {!sil && <path d="M-24 -358 Q0 -332 24 -358" stroke={C.ink} strokeWidth="6" fill="none" />}
+  </g>);
+  const beard = d.beard ? <path d="M-74 8 C-80 92 80 92 74 8 C60 40 40 40 0 38 C-40 40 -60 40 -74 8Z" fill="#17141a" opacity={d.beard === 3 ? .78 : d.beard === 2 ? .95 : .45} /> : null;
+  const mw = 26 * e.mw * (fem ? .85 : 1), my = 50, mc = e.mc, o = 4 + m * 36;
+  const mk = fem ? '#6b1d2e' : C.ink;
   const mouth = m < .07
-    ? <path d={'M' + (-mw) + ' ' + (my - mc * 7) + ' Q0 ' + (my + mc * 16) + ' ' + mw + ' ' + (my - mc * 7)} stroke={C.ink} strokeWidth="7" fill="none" strokeLinecap="round" />
-    : (<g><path d={'M' + (-mw) + ' ' + (my - mc * 5) + ' Q0 ' + (my - 4 - mc * 8) + ' ' + mw + ' ' + (my - mc * 5) + ' Q0 ' + (my + o * 1.6) + ' ' + (-mw) + ' ' + (my - mc * 5) + 'Z'} fill="#4a1a22" stroke={C.ink} strokeWidth="7" strokeLinejoin="round" />
+    ? (fem ? <path d={'M' + (-mw * .8) + ' ' + (my - mc * 5) + ' Q' + (-mw * .35) + ' ' + (my - mc * 5 - 9) + ' 0 ' + (my - mc * 5 - 3) + ' Q' + (mw * .35) + ' ' + (my - mc * 5 - 9) + ' ' + (mw * .8) + ' ' + (my - mc * 5) + ' Q0 ' + (my + mc * 14 + 8) + ' ' + (-mw * .8) + ' ' + (my - mc * 5) + 'Z'} fill="#c2485b" stroke={C.ink} strokeWidth="5" strokeLinejoin="round" />
+      : <path d={'M' + (-mw) + ' ' + (my - mc * 7) + ' Q0 ' + (my + mc * 16) + ' ' + mw + ' ' + (my - mc * 7)} stroke={C.ink} strokeWidth="7" fill="none" strokeLinecap="round" />)
+    : (<g><path d={'M' + (-mw) + ' ' + (my - mc * 5) + ' Q0 ' + (my - 4 - mc * 8) + ' ' + mw + ' ' + (my - mc * 5) + ' Q0 ' + (my + o * 1.6) + ' ' + (-mw) + ' ' + (my - mc * 5) + 'Z'} fill="#4a1a22" stroke={mk} strokeWidth="7" strokeLinejoin="round" />
       {m > .25 && <path d={'M' + (-mw * .7) + ' ' + (my - mc * 5 + 3) + ' Q0 ' + (my - mc * 7 + 2) + ' ' + (mw * .7) + ' ' + (my - mc * 5 + 3) + ' L' + (mw * .6) + ' ' + (my - mc * 5 + 12) + ' Q0 ' + (my - mc * 7 + 10) + ' ' + (-mw * .6) + ' ' + (my - mc * 5 + 12) + 'Z'} fill="#f3efe3" />}
       <ellipse cx="0" cy={my + o * .55} rx={mw * .45} ry={Math.max(2, o * .2)} fill="#c4585f" /></g>);
   const eyes = [-1, 1].map((sx) => {
-    const cx = sx * 32, ry = Math.max(2.5, 22 * e.eo * blink), px = cx + look[0] * 8, py = 2 + look[1] * Math.min(6, Math.max(0, ry - 5));
+    const cx = sx * (fem ? 30 : 32), rx = fem ? 17 : 19, ry = Math.max(2.5, 22 * e.eo * blink * (fem ? 1.1 : 1)), px = cx + look[0] * 8, py = 2 + look[1] * Math.min(6, Math.max(0, ry - 5));
     const by = -34 + e.bh, ba = e.ba * .45;
-    return (<g key={sx}><ellipse cx={cx} cy="2" rx="19" ry={ry} fill="#f6f3ea" stroke={C.ink} strokeWidth="6" />
+    return (<g key={sx}><ellipse cx={cx} cy="2" rx={rx} ry={ry} fill="#f6f3ea" stroke={C.ink} strokeWidth="6" />
       {ry > 6 && (fx === 'heart' ? <path d={HEART} transform={'translate(' + cx + ' 6) scale(' + (1.1 + Math.sin(f * .3) * .12) + ')'} fill="#c0392b" stroke={C.ink} strokeWidth="3" />
         : fx === 'star' ? <polygon points={STAR} transform={'translate(' + cx + ' 2) scale(' + (1 + Math.sin(f * .25) * .1) + ') rotate(' + (f * 3) + ')'} fill="#f3d36a" stroke={C.ink} strokeWidth="2.5" />
         : <g><circle cx={px} cy={py} r={Math.min(9 * e.ps, ry - 1.5)} fill={C.ink} /><circle cx={px - 3} cy={py - 3} r="2.8" fill="#fff" /></g>)}
-      {!sil && <line x1={sx * 14} y1={by + ba} x2={sx * 50} y2={by - ba} stroke={C.ink} strokeWidth="9" strokeLinecap="round" />}
+      {fem && !sil && ry > 6 && <path d={'M' + (cx + sx * rx) + ' -2 l' + (sx * 11) + ' -10 M' + (cx + sx * rx) + ' 6 l' + (sx * 14) + ' -4 M' + (cx + sx * (rx - 7)) + ' ' + (2 - ry) + ' l' + (sx * 5) + ' -9'} stroke={C.ink} strokeWidth="5" strokeLinecap="round" fill="none" />}
+      {!sil && <line x1={sx * 14} y1={by + ba} x2={sx * 50} y2={by - ba} stroke={C.ink} strokeWidth={fem ? 6 : 9} strokeLinecap="round" />}
       {e.tear > .05 && <g opacity={e.tear}><rect x={cx - 6} y="22" width="12" height={52 + Math.sin(f * .4 + sx) * 12} rx="6" fill="#9fd3ea" stroke={C.ink} strokeWidth="3" /><ellipse cx={cx} cy={78 + Math.sin(f * .4 + sx) * 12} rx="14" ry="10" fill="#9fd3ea" stroke={C.ink} strokeWidth="3" /></g>}
       {d.specs ? <circle cx={cx} cy="2" r="27" fill="rgba(255,255,255,.1)" stroke={C.ink} strokeWidth="6" /> : null}</g>);
   });
   const sy = (f * 1.4 + seed * 30) % 70;
+  const earX = fem ? 66 : 76;
   return (
     <g transform={'translate(' + x + ' ' + y + ') rotate(' + rot + ') scale(' + (flip ? -s : s) + ' ' + s + ')'} opacity={op}>
       {!rot && <ellipse cx="0" cy="2" rx={90 * b} ry="14" fill="#000" opacity=".22" />}
       <g transform={'translate(0 ' + (bob + br * .3) + ') scale(' + (1 / Math.sqrt(sq)) + ' ' + sq + ')'}>
         {legs}
-        <path d={'M' + (-ws) + ' -338 Q0 -372 ' + ws + ' -338 L' + ww + ' -196 Q0 -180 ' + (-ww) + ' -196Z'} fill={col(d.top)} stroke={C.ink} strokeWidth="8" strokeLinejoin="round" />
-        <path d={'M' + (ws * .25) + ' -352 L' + ws + ' -338 L' + ww + ' -196 Q' + (ww * .3) + ' -186 ' + (ww * .25) + ' -196Z'} fill="#000" opacity=".2" />
-        {!sil && <path d="M-24 -358 Q0 -332 24 -358" stroke={C.ink} strokeWidth="6" fill="none" />}
+        {torso}
         {arm(armL, -1, false)}{arm(aR, 1, phone)}
         {crutch && <g><line x1={bw + 16} y1="-325" x2={bw + 90} y2="-6" stroke={C.ink} strokeWidth="22" strokeLinecap="round" /><line x1={bw + 16} y1="-325" x2={bw + 90} y2="-6" stroke="#a77b4d" strokeWidth="11" strokeLinecap="round" /><line x1={bw - 6} y1="-326" x2={bw + 40} y2="-318" stroke={C.ink} strokeWidth="22" strokeLinecap="round" /><line x1={bw - 6} y1="-326" x2={bw + 40} y2="-318" stroke="#a77b4d" strokeWidth="11" strokeLinecap="round" /></g>}
-        <Limb a={[0, -358]} b={[0, -392]} w={40 * Math.min(b, 1.3)} col={col(d.sk)} />
+        <Limb a={[0, -358]} b={[0, -392]} w={(fem ? 30 : 40) * Math.min(b, 1.3)} col={col(d.sk)} />
         <g transform={'translate(0 ' + (-440 + br) + ') rotate(' + headT + ') scale(' + d.hd + ')'}>
-          {d.hair === 'long' && <path d="M-84 -10 C-118 120 -96 205 -52 220 L52 220 C96 205 118 120 84 -10Z" fill={col(d.hc)} stroke={C.ink} strokeWidth="8" strokeLinejoin="round" />}
-          <ellipse cx="-76" cy="6" rx="12" ry="20" fill={col(d.sk)} stroke={C.ink} strokeWidth="6" /><ellipse cx="76" cy="6" rx="12" ry="20" fill={col(d.sk)} stroke={C.ink} strokeWidth="6" />
-          <ellipse cx="0" cy="0" rx="76" ry="88" fill={col(d.sk)} stroke={C.ink} strokeWidth="8" />
-          <path d="M34 -84 C86 -56 86 50 34 86 C62 40 62 -40 34 -84Z" fill="#000" opacity=".14" />
+          {d.hair === 'long' && <path d="M-86 -14 C-128 120 -112 236 -62 256 L62 256 C112 236 128 120 86 -14Z" fill={col(d.hc)} stroke={C.ink} strokeWidth="8" strokeLinejoin="round" />}
+          <ellipse cx={-earX} cy="6" rx="12" ry="20" fill={col(d.sk)} stroke={C.ink} strokeWidth="6" /><ellipse cx={earX} cy="6" rx="12" ry="20" fill={col(d.sk)} stroke={C.ink} strokeWidth="6" />
+          {fem && !sil && [-1, 1].map((sg) => <g key={sg}><circle cx={sg * earX} cy="30" r="7" fill="#e8c14f" stroke={C.ink} strokeWidth="3" /><circle cx={sg * earX} cy="46" r="5" fill="#e8c14f" stroke={C.ink} strokeWidth="3" /></g>)}
+          {fem ? <path d="M-68 -10 C-70 -70 -40 -88 0 -88 C40 -88 70 -70 68 -10 C66 50 36 90 0 92 C-36 90 -66 50 -68 -10Z" fill={col(d.sk)} stroke={C.ink} strokeWidth="8" strokeLinejoin="round" />
+            : <ellipse cx="0" cy="0" rx="76" ry="88" fill={col(d.sk)} stroke={C.ink} strokeWidth="8" />}
+          <path d="M34 -84 C86 -56 86 50 34 86 C62 40 62 -40 34 -84Z" fill="#000" opacity=".14" transform={fem ? 'scale(.86 1)' : undefined} />
           {beard}
+          {!sil && d.lines ? <path d="M-42 26 Q-50 44 -40 62 M42 26 Q50 44 40 62 M-34 -52 Q0 -60 34 -52" stroke={C.ink} strokeWidth="3.5" fill="none" strokeLinecap="round" opacity=".45" /> : null}
           {!sil && <g>
-            <ellipse cx="-50" cy="30" rx="16" ry="9" fill="#c9605a" opacity={e.bl * .5} /><ellipse cx="50" cy="30" rx="16" ry="9" fill="#c9605a" opacity={e.bl * .5} />
-            <path d="M2 14 Q14 28 0 30" stroke={C.ink} strokeWidth="5" fill="none" strokeLinecap="round" />{mouth}</g>}
+            <ellipse cx="-50" cy="30" rx="16" ry="9" fill="#c9605a" opacity={clamp(e.bl * .5 + (fem ? .3 : 0))} /><ellipse cx="50" cy="30" rx="16" ry="9" fill="#c9605a" opacity={clamp(e.bl * .5 + (fem ? .3 : 0))} />
+            <path d={fem ? 'M2 16 Q9 26 0 27' : 'M2 14 Q14 28 0 30'} stroke={C.ink} strokeWidth="5" fill="none" strokeLinecap="round" />{mouth}</g>}
           {eyes}
           {d.specs ? <line x1="-5" y1="0" x2="5" y2="0" stroke={C.ink} strokeWidth="5" /> : null}
           {!sil && hairFront(d.hair, d.hc)}
           {bandHead && <g><path d="M-76 -34 Q0 -62 76 -34 L76 -8 Q0 -36 -76 -8Z" fill={C.white} stroke={C.ink} strokeWidth="5" /><rect x="30" y="-58" width="34" height="30" rx="5" fill={C.white} stroke={C.ink} strokeWidth="4" /></g>}
+          {hp && !sil && <g><path d="M-86 -6 C-96 -138 96 -138 86 -6" fill="none" stroke={C.ink} strokeWidth="20" strokeLinecap="round" /><path d="M-86 -6 C-96 -138 96 -138 86 -6" fill="none" stroke="#3a3f4d" strokeWidth="10" strokeLinecap="round" />
+            {[-1, 1].map((sg) => <rect key={sg} x={sg > 0 ? 72 : -106} y="-30" width="34" height="68" rx="15" fill="#2b2f3a" stroke={C.ink} strokeWidth="6" />)}</g>}
           {!sil && e.sw > .05 && [64, -64].map((px, i) => <path key={i} transform={'translate(' + px + ' ' + (-50 + ((sy + i * 30) % 70)) + ')'} d="M0 -14 C10 0 8 12 0 12 C-8 12 -10 0 0 -14Z" fill="#bfe3f2" stroke={C.ink} strokeWidth="3" opacity={e.sw * (1 - ((sy + i * 30) % 70) / 70)} />)}
           {e.vein > .05 && <g opacity={e.vein} transform={'translate(50 -66) scale(' + (1 + Math.sin(f * .4) * .15) + ')'}><path d="M-9 0 L9 0 M0 -9 L0 9" stroke="#a83232" strokeWidth="5" strokeLinecap="round" /></g>}
           {e.steam > .05 && [-1, 1].map((sg) => [0, 1, 2].map((i) => { const q = ((f * 2 + i * 20) % 60) / 60; return <circle key={sg + '-' + i} cx={sg * (92 + q * 14)} cy={-10 - q * 80} r={10 + q * 16} fill={C.white} stroke={C.ink} strokeWidth="3" opacity={(1 - q) * e.steam} />; }))}
@@ -310,14 +340,6 @@ const Char = (p) => {
       </g>
     </g>);
 };
-
-const BackHead = ({x, y, s, f, nod = 0}) => (
-  <g transform={'translate(' + x + ' ' + y + ') scale(' + s + ') rotate(' + (Math.sin(f * .04) * 1.2 + nod * 6) + ')'}>
-    <path d="M-170 0 C-170 -150 -110 -200 0 -200 C110 -200 170 -150 170 0Z" fill="#202433" stroke={C.ink} strokeWidth="9" />
-    <rect x="-34" y="-232" width="68" height="56" fill="#b88a6c" stroke={C.ink} strokeWidth="8" />
-    <ellipse cx="-88" cy="-300" rx="14" ry="24" fill="#b88a6c" stroke={C.ink} strokeWidth="7" /><ellipse cx="88" cy="-300" rx="14" ry="24" fill="#b88a6c" stroke={C.ink} strokeWidth="7" />
-    <ellipse cx="0" cy="-312" rx="86" ry="100" fill="#15121a" stroke={C.ink} strokeWidth="8" />
-  </g>);
 
 // ---------------------------------------------------------------- fx + small props
 const Heart = ({x, y, s = 1, c = '#c0392b', r = 0, o = 1}) => <path d={HEART} transform={'translate(' + x + ' ' + y + ') rotate(' + r + ') scale(' + s + ')'} fill={c} stroke={C.ink} strokeWidth={3 / s} opacity={o} />;
@@ -338,6 +360,42 @@ const Bill = ({x, y, r, f, i}) => (<g transform={'translate(' + x + ' ' + y + ')
   <rect x="-50" y="-34" width="100" height="62" rx="8" fill={C.yellow} stroke={C.ink} strokeWidth="6" /><circle cx="0" cy="-3" r="17" fill={C.yellowD} stroke={C.ink} strokeWidth="4" /></g>);
 const Bulb = ({x, y, s = 1, f}) => (<g transform={'translate(' + x + ' ' + y + ') scale(' + s + ')'}>{Array.from({length: 8}, (_, i) => <line key={i} x1="0" y1="-120" x2="0" y2="-170" stroke={C.yellow} strokeWidth="10" strokeLinecap="round" transform={'rotate(' + (i * 45 + 22) + ')'} opacity={.6 + Math.sin(f * .4 + i) * .4} />)}<circle r="80" fill={C.yellow} stroke={C.ink} strokeWidth="9" /><rect x="-34" y="76" width="68" height="46" rx="10" fill={C.greyL} stroke={C.ink} strokeWidth="8" /></g>);
 
+// ---------------------------------------------------------------- podcast studio
+const FOAM = (() => { const o = []; for (let r = 0; r < 7; r++) for (let c = 0; c < 12; c++) { const x = -300 + c * 160, y = -120 + r * 160;
+  o.push(<g key={r + '-' + c}><rect x={x} y={y} width="150" height="150" rx="8" fill={(r + c) % 2 ? '#252b3d' : '#2c3347'} stroke={C.ink} strokeWidth="5" /><path d={'M' + x + ' ' + y + ' L' + (x + 150) + ' ' + (y + 150) + ' M' + (x + 150) + ' ' + y + ' L' + x + ' ' + (y + 150)} stroke="#1a1e2c" strokeWidth="4" /></g>); } return o; })();
+const Studio = ({f}) => { const pl = .75 + Math.sin(f * .08) * .25; return (
+  <g>
+    <rect x={BX} y="-300" width={BW} height="1900" fill="#1a1e2c" />{FOAM}
+    <rect x="780" y="780" width="300" height="16" fill="#5a4030" stroke={C.ink} strokeWidth="6" />
+    <rect x="800" y="710" width="40" height="70" fill={C.red} stroke={C.ink} strokeWidth="5" /><rect x="850" y="690" width="36" height="90" fill={C.yellowD} stroke={C.ink} strokeWidth="5" /><rect x="895" y="720" width="50" height="60" fill="#3e5ea8" stroke={C.ink} strokeWidth="5" />
+    <g transform="translate(-10 0)"><rect x="40" y="1000" width="90" height="120" rx="12" fill="#6b4f3a" stroke={C.ink} strokeWidth="7" />{[-60, -20, 20, 60].map((dx, i) => <path key={i} d={'M85 1000 Q' + (85 + dx * 1.6) + ' ' + (880 - (i % 2) * 40) + ' ' + (85 + dx * 2.4) + ' ' + (900 - (i % 2) * 20) + ' Q' + (85 + dx * 1.2) + ' 960 85 1000Z'} fill="#3e5a3a" stroke={C.ink} strokeWidth="5" />)}</g>
+    <text x="540" y="740" textAnchor="middle" fontSize="88" fontFamily="Impact, 'Arial Black', sans-serif" fill="#f3d36a" stroke={C.ink} strokeWidth="7" paintOrder="stroke" opacity={.85 + .1 * Math.sin(f * .07)}>RUSSEL BHAI SHOW</text>
+    <g transform="translate(540 880)"><circle r="130" fill="url(#glow)" opacity={.25 * pl} /><rect x="-120" y="-42" width="240" height="84" rx="16" fill="#2a0f12" stroke={C.ink} strokeWidth="7" /><text textAnchor="middle" y="20" fontSize="62" fontFamily="Impact, 'Arial Black', sans-serif" fill="#e0453a" opacity={pl} stroke={C.ink} strokeWidth="2">ON AIR</text></g>
+  </g>); };
+const StudioCrutch = () => (<g><line x1="60" y1="1480" x2="110" y2="1040" stroke={C.ink} strokeWidth="24" strokeLinecap="round" /><line x1="60" y1="1480" x2="110" y2="1040" stroke="#a77b4d" strokeWidth="12" strokeLinecap="round" /><line x1="84" y1="1052" x2="150" y2="1062" stroke={C.ink} strokeWidth="24" strokeLinecap="round" /><line x1="84" y1="1052" x2="150" y2="1062" stroke="#a77b4d" strokeWidth="12" strokeLinecap="round" /></g>);
+const Cup = ({x}) => (<g transform={'translate(' + x + ' 1440)'}><path d="M-22 -42 L22 -42 L16 0 L-16 0Z" fill={C.white} stroke={C.ink} strokeWidth="5" strokeLinejoin="round" /><path d="M22 -32 q20 4 0 20" fill="none" stroke={C.ink} strokeWidth="5" /><ellipse cx="0" cy="-42" rx="22" ry="6" fill="#8a5a3a" stroke={C.ink} strokeWidth="4" /></g>);
+const Mic = ({x}) => (<g transform={'translate(' + x + ' 1440)'}><rect x="-7" y="-56" width="14" height="56" fill="#2b2d35" stroke={C.ink} strokeWidth="5" /><ellipse cx="0" cy="-70" rx="26" ry="32" fill="#4a4e5a" stroke={C.ink} strokeWidth="7" /><path d="M-18 -82 H18 M-21 -70 H21 M-18 -58 H18" stroke="#2b2d35" strokeWidth="4" /></g>);
+const Table = () => (<g>
+  <rect x="-200" y="1470" width="1500" height="900" fill="#3b2a1e" stroke={C.ink} strokeWidth="8" /><rect x="-200" y="1660" width="1500" height="10" fill={C.yellowD} opacity=".5" />
+  <rect x="-200" y="1440" width="1500" height="48" rx="10" fill="#6b4f3a" stroke={C.ink} strokeWidth="8" />
+  <Cup x={470} /><Cup x={640} /><Mic x={300} /><Mic x={800} /></g>);
+const Pod = ({f, rr, n = {}, crutch = true}) => {
+  const N = {ex: 'neutral', ex2: null, ek: 0, mo: 0, armL: [8, 6], armR: [8, 6], look: [1, 0], tilt: 0, ...n};
+  return (<g><Studio f={f} />{crutch && <StudioCrutch />}
+    <Char k="nar" hp x={300} y={1860} s={1.45} ex={N.ex} ex2={N.ex2} ek={N.ek} mo={N.mo} look={N.look} armL={N.armL} armR={N.armR} tilt={N.tilt} f={f} seed={3} />
+    <Char k="rus" hp x={800} y={1860} s={1.45} flip ex={rr.ex} ex2={rr.ex2} ek={rr.ek} mo={rr.mo} sq={rr.sq} look={[-1, 0]} tilt={Math.sin(f * .07) * 3} f={f} seed={6} />
+    <Table /></g>);
+};
+// Russel's live reaction to the story (per scene: start / end expression)
+const REACT = [['neutral', 'smug'], ['smug', 'excited'], ['suspicion', 'shock'], ['shock', 'laugh'], ['laugh', 'laugh'], ['smug', 'suspicion'], ['suspicion', 'excited'],
+  ['excited', 'shock'], ['awe', 'smug'], ['shock', 'laugh'], ['laugh', 'laugh'], ['smug', 'laugh'], ['laugh', 'laugh']];
+const rusR = (i, f, ps) => { const [a, b] = REACT[i], lau = a === 'laugh' || (b === 'laugh' && ps > .3), w = Math.abs(Math.sin(f * .42));
+  return {ex: a, ex2: b, ek: clamp(ps * 1.4 - .1), mo: lau ? .25 + .45 * w : 0, sq: lau ? 1 + w * .035 : 1}; };
+const RPip = ({f, rr}) => (<g transform="translate(895 1735)"><circle r="150" fill="#1a1e2c" stroke={C.ink} strokeWidth="10" /><clipPath id="rpc"><circle r="144" /></clipPath>
+  <g clipPath="url(#rpc)"><rect x="-150" y="-150" width="300" height="300" fill="#252b3d" /><rect x="-90" y="-130" width="180" height="40" rx="10" fill="#2a0f12" /><text textAnchor="middle" y="-100" fontSize="32" fontFamily="Impact, 'Arial Black', sans-serif" fill="#e0453a">ON AIR</text>
+    <Char k="rus" hp x={0} y={470} s={1.1} ex={rr.ex} ex2={rr.ex2} ek={rr.ek} mo={rr.mo} sq={rr.sq} look={[-1, 0]} tilt={Math.sin(f * .07) * 3} f={f} seed={6} /></g>
+  <circle r="150" fill="none" stroke={C.yellow} strokeWidth="6" /><rect x="-76" y="118" width="152" height="38" rx="19" fill={C.yellow} stroke={C.ink} strokeWidth="5" /><text textAnchor="middle" y="146" fontSize="26" fontFamily="Impact, 'Arial Black', sans-serif" fill={C.ink}>RUSSEL BHAI</text></g>);
+
 // ---------------------------------------------------------------- backgrounds
 const LivingRoom = ({f}) => (
   <g>
@@ -354,7 +412,6 @@ const LivingRoom = ({f}) => (
     <rect x="90" y="880" width="900" height="330" rx="70" fill="#7a5a3f" stroke={C.ink} strokeWidth="10" /><rect x="60" y="1000" width="150" height="360" rx="50" fill="#6b4f3a" stroke={C.ink} strokeWidth="10" /><rect x="870" y="1000" width="150" height="360" rx="50" fill="#6b4f3a" stroke={C.ink} strokeWidth="10" />
     <rect x="150" y="1130" width="780" height="210" rx="40" fill="#8a6847" stroke={C.ink} strokeWidth="10" /><line x1="540" y1="1140" x2="540" y2="1330" stroke={C.ink} strokeWidth="6" />
   </g>);
-const LeanCrutch = () => (<g><line x1="880" y1="940" x2="935" y2="1390" stroke={C.ink} strokeWidth="24" strokeLinecap="round" /><line x1="880" y1="940" x2="935" y2="1390" stroke="#a77b4d" strokeWidth="12" strokeLinecap="round" /><line x1="850" y1="945" x2="915" y2="960" stroke={C.ink} strokeWidth="24" strokeLinecap="round" /><line x1="850" y1="945" x2="915" y2="960" stroke="#a77b4d" strokeWidth="12" strokeLinecap="round" /></g>);
 
 const Bedroom = ({f, lamp = 1}) => (
   <g>
@@ -483,7 +540,7 @@ const CallLive = ({f, ampG = 0, ampH = 0, timer = null, exG = 'smug', exG2 = nul
     <g clipPath="url(#scr)"><rect x="216" y="356" width="648" height="1208" fill="#cdbf8a" />
       {glam && Array.from({length: 14}, (_, i) => <polygon key={i} points={'540,980 ' + (540 + Math.cos(i * .45 + f * .01) * 900) + ',' + (980 + Math.sin(i * .45 + f * .01) * 900) + ' ' + (540 + Math.cos(i * .45 + .2 + f * .01) * 900) + ',' + (980 + Math.sin(i * .45 + .2 + f * .01) * 900)} fill={C.white} opacity=".28" />)}
       <rect x="260" y="520" width="150" height="330" fill="#16233f" stroke={C.ink} strokeWidth="8" /><rect x="470" y="1180" width="400" height="400" fill="#8a6847" stroke={C.ink} strokeWidth="8" />
-      <Char k="girl" x={540} y={1600} s={1.7} ex={exG} ex2={exG2} ek={ekG} mo={ampG} f={f} look={lookG} armL={[18, 30]} armR={[18, 30]} seed={5} />
+      <Char k="girl" x={540} y={1650} s={1.7} ex={exG} ex2={exG2} ek={ekG} mo={ampG} f={f} look={lookG} armL={[18, 30]} armR={[18, 30]} seed={5} />
       <rect x="216" y="356" width="648" height="120" fill="#000" opacity=".25" /></g>
     {pip && <g><rect x="628" y="520" width="196" height="246" rx="24" fill="#16233f" stroke={C.yellow} strokeWidth="6" /><g clipPath="url(#pip)"><Char k="hero" x={726} y={920} s={.95} ex={exH} mo={ampH} f={f} fx={exH === 'awe' ? 'star' : null} seed={3} /></g></g>}
     {timer !== null && <text x="540" y="470" textAnchor="middle" fontSize="46" fill={C.yellow} fontFamily="Consolas, monospace" stroke={C.ink} strokeWidth="2">{tstr}</text>}
@@ -498,7 +555,7 @@ const AppGrid = ({f}) => (<g><rect x="216" y="356" width="648" height="1208" rx=
   {Array.from({length: 12}, (_, i) => { const cx = 300 + (i % 3) * 200, cy = 560 + Math.floor(i / 3) * 230, hot = i === 5; return (<g key={i}><rect x={cx - 70} y={cy - 70} width="140" height="140" rx="34" fill={hot ? '#b5493f' : ['#5e6470', '#6b4f3a', '#3b4052', '#cdb978'][i % 4]} stroke={C.ink} strokeWidth="6" />{hot && <Heart x={cx} y={cy + 8} s={3.6} c="#f6dcdc" />}</g>); })}</g>);
 const PhoneBig = ({f, shake: sk = 0, children}) => { const sx = sk ? (rnd(f * 3.1) - .5) * sk : 0, sy = sk ? (rnd(f * 5.3) - .5) * sk : 0; return (
   <g transform={'translate(' + sx + ' ' + sy + ')'}><rect x="190" y="330" width="700" height="1260" rx="96" fill="#0d0e13" stroke={C.ink} strokeWidth="10" /><rect x="216" y="356" width="648" height="1208" rx="72" fill="#1b2747" />{children}<rect x="436" y="368" width="208" height="30" rx="15" fill="#0d0e13" /></g>); };
-const Pip = ({f, amp}) => (<g transform="translate(830 1520)"><circle r="170" fill="#5b4a3b" stroke={C.ink} strokeWidth="10" /><clipPath id="pipc"><circle r="165" /></clipPath><g clipPath="url(#pipc)"><Char k="old" x={0} y={480} s={1.1} ex="frustration" mo={amp} f={f} look={[-1, 0]} /></g></g>);
+const Pip = ({f, amp}) => (<g transform="translate(830 1520)"><circle r="170" fill="#252b3d" stroke={C.ink} strokeWidth="10" /><clipPath id="pipc"><circle r="165" /></clipPath><g clipPath="url(#pipc)"><Char k="nar" hp x={0} y={480} s={1.1} ex="frustration" mo={amp} f={f} look={[-1, 0]} /></g></g>);
 
 // ---------------------------------------------------------------- scenes
 const Cm = ({f, c, children}) => {
@@ -519,15 +576,13 @@ const Light = ({w = {}, f}) => (
 const IT1 = [{side: 'l', w: 320, lines: 1, u: .04}, {side: 'r', w: 380, lines: 2, u: .22}, {side: 'l', w: 200, icon: 'heart', u: .42}, {side: 'r', w: 200, icon: 'heart', u: .56}, {side: 'l', w: 360, lines: 2, u: .72}];
 const IT2 = [{side: 'r', w: 210, icon: 'cam', u: .03}, {side: 'l', w: 300, icon: 'parents', u: .2}, {side: 'r', w: 210, icon: 'cam', u: .4}, {side: 'l', w: 240, icon: 'clock', u: .55}, {side: 'r', w: 210, icon: 'cam', u: .72}, {side: 'l', w: 240, icon: 'x', u: .86}];
 
-const S0 = ({f, si, sp, amp}) => {
-  if (si === 0) return [<g><Cm f={f} c={{x0: 560, y0: 1040, z0: 1, x1: 520, y1: 1090, z1: 1.25, k: sp}}><LivingRoom f={f} />
-    <Char k="old" x={560} y={1410} s={1.5} flip sit bandage ex="regret" ex2="nervous" ek={.5 + .5 * Math.sin(f * .02)} mo={amp} f={f} look={[-1, .2]} armL={[12, 30]} armR={[24, 50]} /><LeanCrutch />
-    <BackHead x={60} y={1900} s={2.1} f={f} nod={Math.sin(f * .05) * .5} /></Cm><Light w={{cool: 1, dark: .2}} f={f} /></g>, true];
+const S0 = ({f, si, sp, amp, rr}) => {
+  if (si === 0) return [<g><Cm f={f} c={{x0: 550, y0: 1240, z0: 1, x1: 530, y1: 1260, z1: 1.1, k: sp}}><Pod f={f} rr={rr} n={{ex: 'regret', ex2: 'nervous', ek: .5 + .5 * Math.sin(f * .02), mo: amp, armR: [55 + amp * 45 + Math.sin(f * .2) * 8, 45], look: [1, .1]}} /></Cm><Light w={{warm: .5, vig: .7}} f={f} /></g>, true];
   if (si === 1) return [<g><Cm f={f} c={{x0: 540, y0: 1010, z0: 1, x1: 540, y1: 960, z1: 1.16, k: sp}}><LivingRoom f={f} />
     <Char k="fa" x={170} y={1530} s={1.35} ex="smug" mo={amp * .5} f={f} look={[1, 0]} seed={2} armR={[55 + Math.sin(f * .14) * 14, 10]} phone />
     <Char k="hero" x={540} y={1550} s={1.35} ex="nervous" f={f} look={[-1, .2]} seed={3} armL={[20, 40]} armR={[18, 30]} />
     <Char k="fb" x={910} y={1530} s={1.35} flip ex="excited" mo={amp * .5} f={f} look={[-1, 0]} seed={4} armR={[55 + Math.sin(f * .14 + 2) * 14, 10]} phone /></Cm><Light w={{warm: 1}} f={f} /></g>, false];
-  return [<g><Cm f={f} c={{x0: 540, y0: 960, z0: 1, x1: 540, y1: 930, z1: 1.1, k: sp}}><LivingRoom f={f} /><Char k="old" x={540} y={2290} s={3.4} ex="regret" mo={amp} f={f} look={[0, .3]} /></Cm><Light w={{cool: 1, dark: .3}} f={f} /></g>, true];
+  return [<g><Cm f={f} c={{x0: 300, y0: 1290, z0: 1.5, x1: 300, y1: 1270, z1: 1.8, k: sp}}><Pod f={f} rr={rr} n={{ex: 'regret', ex2: 'sad', ek: sp, mo: amp, look: [.4, .2]}} /></Cm><Light w={{warm: .5, vig: .8}} f={f} /></g>, true];
 };
 const S1 = ({f, si, sf, sl, sp, amp}) => {
   if (si === 0) return [<g><Cm f={f} c={{x0: 600, y0: 1010, z0: 1, x1: 640, y1: 1000, z1: 1.22, k: sp}}><Bedroom f={f} /><Clock x={560} y={330} r={70} m={120} />
@@ -546,7 +601,7 @@ const S2 = ({f, si, sf, sl, sp, amp}) => {
     <PhoneBig f={f} shake={since('buzz', f) < 18 ? 8 : 0}><Chat f={sf} sp={sp} sl={sl} items={IT2} /></PhoneBig></Cm><Light w={{dark: .5}} f={f} /></g>, false];
   const g = 1.6 + sp * .3;
   return [<g><Cm f={f} c={{x0: 520, y0: 1000, z0: 1, x1: 470, y1: 900, z1: 1.35, k: sp}}><GirlRoom f={f} lamp={.4} />
-    <Char k="rus" sil x={760} y={1560} s={g * 1.15} flip ex="angry" f={f} seed={7} /><Char k="girl" sil x={200} y={1560} s={g} ex="angry" f={f} seed={8} />
+    <Char k="dad" sil x={760} y={1560} s={g * 1.15} flip ex="angry" f={f} seed={7} /><Char k="girl" sil x={200} y={1560} s={g} ex="angry" f={f} seed={8} />
     <Char k="girl" x={480} y={1440} s={1.6} phone ex="nervous" mo={amp} look={[1, .3]} f={f} armR={[40, 95]} seed={5} /></Cm><Light w={{dark: .6, drama: .4}} f={f} /></g>, false];
 };
 const S3 = ({f, si, sp, amp}) => {
@@ -573,7 +628,7 @@ const S5 = ({f, si, sf, sl, sp, amp}) => {
 };
 const S6 = ({f, si, sf, sl, sp, amp}) => {
   if (si === 0) return [<g><Cm f={f} c={{x0: 540, y0: 960, z0: 1, x1: 540, y1: 920, z1: 1.2, k: sp}}><rect x={BX} y="-300" width={BW} height="2600" fill="#0b1226" /><g transform="translate(0 -120)"><PhoneBig f={f}><CallLive f={f} glam exG="smug" ekG={0} exH="awe" /></PhoneBig></g>
-    <BackHead x={170} y={2020} s={2.3} f={f} nod={.3} />{[0, 1, 2, 3, 4, 5].map((i) => { const q = ((f * .02 + i / 6) % 1); return <polygon key={i} points={STAR} transform={'translate(' + (540 + Math.cos(i * 1.4) * (260 + q * 260)) + ' ' + (700 + Math.sin(i * 1.4) * (260 + q * 260)) + ') scale(' + (2 + q * 2) + ')'} fill={C.yellow} stroke={C.ink} strokeWidth="2" opacity={1 - q} />; })}</Cm><Light w={{warm: .5}} f={f} /></g>, false];
+    {[0, 1, 2, 3, 4, 5].map((i) => { const q = ((f * .02 + i / 6) % 1); return <polygon key={i} points={STAR} transform={'translate(' + (540 + Math.cos(i * 1.4) * (260 + q * 260)) + ' ' + (700 + Math.sin(i * 1.4) * (260 + q * 260)) + ') scale(' + (2 + q * 2) + ')'} fill={C.yellow} stroke={C.ink} strokeWidth="2" opacity={1 - q} />; })}</Cm><Light w={{warm: .5}} f={f} /></g>, false];
   if (si === 1) return [<g><Cm f={f} c={{x0: 540, y0: 960, z0: 1, x1: 540, y1: 930, z1: 1.18, k: sp}}><rect x={BX} y="-300" width={BW} height="2600" fill="#16233f" /><PhoneBig f={f}><CallLive f={f} timer={sp * 900} ampG={ampAt(f - 8) * .8} ampH={amp * .6} exG="excited" exH="excited" /></PhoneBig><Hearts f={f} x={540} y={900} n={6} spread={500} rise={600} /></Cm><Light w={{warm: .8}} f={f} /></g>, false];
   return [<g><Cm f={f} c={{x0: 540, y0: 960, z0: 1.3, x1: 540, y1: 900, z1: 1.55, k: sp}}><rect x={BX} y="-300" width={BW} height="2600" fill="#0b1226" /><PhoneBig f={f}><CallLive f={f} timer={780 + sp * 60} ampG={amp} exG="smug" exG2="suspicion" ekG={sp} lookG={[1, 0]} exH="excited" ampH={0} /></PhoneBig></Cm><Light w={{dark: .6, drama: .3}} f={f} /></g>, false];
 };
@@ -618,21 +673,20 @@ const S10 = ({f, si, sf, sl, sp, amp}) => {
   return [<g><Cm f={f} c={{x0: 600, y0: 1000, z0: 1, x1: 700, y1: 960, z1: 1.3, k: sp}}><Hospital f={f} /><Char k="hero" x={500} y={1450} s={1.5} sit bandHead ex="sad" f={f} />
     <path d="M380 1120 L840 1120 L860 1420 L360 1420Z" fill="#9aa3b5" stroke={C.ink} strokeWidth="9" strokeLinejoin="round" /><path d="M380 1170 Q600 1210 840 1170" stroke="#7b8498" strokeWidth="10" fill="none" /></Cm><Light w={{cool: .7, warm: .2}} f={f} /></g>, false];
 };
-const S11 = ({f, si, sf, sl, sp, amp}) => {
-  if (si === 0) { const g = clamp((amp - .2) * 3), tilt = Math.sin(f * .3) * 7 * g; return [<g><Cm f={f} c={{x0: 560, y0: 1040, z0: 1.05, x1: 520, y1: 1070, z1: 1.3, k: sp}}><LivingRoom f={f} />
-    <Char k="old" x={560} y={1410} s={1.5} flip sit bandage ex="frustration" ex2="angry" ek={sp} mo={amp} tilt={tilt} f={f} look={[-1, 0]} armL={[12, 30]} armR={[110 + Math.sin(f * .3) * 14, 40]} /><LeanCrutch /><BackHead x={60} y={1900} s={2.1} f={f} nod={Math.sin(f * .25) * g} /></Cm><Light w={{cool: 1, dark: .2}} f={f} /></g>, true]; }
+const S11 = ({f, si, sf, sl, sp, amp, rr}) => {
+  if (si === 0) { const g = clamp((amp - .2) * 3), tilt = Math.sin(f * .3) * 5 * g; return [<g><Cm f={f} c={{x0: 550, y0: 1240, z0: 1.05, x1: 470, y1: 1250, z1: 1.3, k: sp}}>
+    <Pod f={f} rr={rr} n={{ex: 'frustration', ex2: 'angry', ek: sp, mo: amp, tilt, look: [1, 0], armL: [60, 40], armR: [110 + Math.sin(f * .3) * 14, 40]}} /></Cm><Light w={{warm: .5, vig: .7}} f={f} /></g>, true]; }
   const st = since('stamp', f), q = st < 9999 ? ease(st / 8) : 0;
   return [<g><Cm f={f} c={{x0: 540, y0: 960, z0: 1, x1: 540, y1: 940, z1: 1.15, k: sp}}><rect x={BX} y="-300" width={BW} height="2600" fill="#0b1226" /><PhoneBig f={f}><AppGrid f={f} /></PhoneBig>
     {q > 0 && <g transform={'translate(540 960) scale(' + (2.2 - q * 1.2) + ')'} opacity={q}><circle r="290" fill="none" stroke="#b5493f" strokeWidth="46" /><line x1="-205" y1="-205" x2="205" y2="205" stroke="#b5493f" strokeWidth="46" strokeLinecap="round" /></g>}</Cm><Pip f={f} amp={amp} /><Light w={{cool: .8, dark: .3}} f={f} /></g>, true];
 };
-const S12 = ({f, si, sf, sl, sp, amp}) => {
-  if (si === 0) { const gl = since('ding', f); return [<g><Cm f={f} c={{x0: 540, y0: 960, z0: 1, x1: 540, y1: 940, z1: 1.12, k: sp}}><LivingRoom f={f} />
-    <Char k="old" x={540} y={2290} s={3.4} ex="smug" ex2="excited" ek={sp} mo={amp} f={f} />
-    {Array.from({length: 5}, (_, i) => { const q = ((f * .012 + i / 5) % 1); return <Bill key={i} x={lerp(200, 1100, q)} y={300 + i * 70 - q * 120 + Math.sin(f * .1 + i) * 30} r={Math.sin(f * .08 + i) * 20} f={f} i={i} />; })}
-    {gl < 9999 && <Bulb x={860} y={360} s={clamp(gl / 10) * 1.1} f={f} />}</Cm><Light w={{cool: 1, dark: .15}} f={f} /></g>, true]; }
-  return [<g><Cm f={f} c={{x0: 540, y0: 1100, z0: 1.1, x1: 540, y1: 1060, z1: 1, k: sp}}><LivingRoom f={f} />
-    <Char k="rus" x={330} y={1410} s={1.4} sit ex="excited" mo={amp * .35} f={f} seed={6} armR={[40, 50]} />
-    <Char k="old" x={800} y={1410} s={1.4} flip sit bandage ex="smug" mo={amp} f={f} seed={2} armR={[150, 10]} armL={[12, 30]} look={[0, 0]} /><LeanCrutch /></Cm><Light w={{cool: .8}} f={f} /></g>, true];
+const S12 = ({f, si, sf, sl, sp, amp, rr}) => {
+  if (si === 0) { const gl = since('ding', f); return [<g><Cm f={f} c={{x0: 300, y0: 1290, z0: 1.5, x1: 300, y1: 1270, z1: 1.75, k: sp}}>
+    <Pod f={f} rr={rr} n={{ex: 'smug', ex2: 'excited', ek: sp, mo: amp, look: [1, 0], armR: [100 + Math.sin(f * .25) * 14, 30]}} />
+    {Array.from({length: 5}, (_, i) => { const q = ((f * .012 + i / 5) % 1); return <Bill key={i} x={lerp(-60, 660, q)} y={800 + i * 55 - q * 100 + Math.sin(f * .1 + i) * 30} r={Math.sin(f * .08 + i) * 20} f={f} i={i} />; })}
+    {gl < 9999 && <Bulb x={330} y={900} s={clamp(gl / 10) * .7} f={f} />}</Cm><Light w={{warm: .5, vig: .8}} f={f} /></g>, true]; }
+  return [<g><Cm f={f} c={{x0: 550, y0: 1250, z0: 1.1, x1: 550, y1: 1230, z1: 1, k: sp}}>
+    <Pod f={f} rr={rr} n={{ex: 'smug', ex2: 'laugh', ek: sp, mo: amp, look: [1, 0], armR: [150, 10], armL: [12, 30]}} /></Cm><Light w={{warm: .5, vig: .7}} f={f} /></g>, true];
 };
 const SCENES = [S0, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S12];
 
@@ -646,6 +700,12 @@ const Defs = () => (<defs>
 </defs>);
 const Notif = ({f}) => { const d = since('ping', f); if (d > 70) return null; const q = d < 10 ? ease(d / 10) : d > 58 ? 1 - ease((d - 58) / 12) : 1;
   return (<g transform={'translate(0 ' + (-220 + q * 250) + ')'}><rect x="60" y="0" width="960" height="150" rx="40" fill="#1b2747" stroke={C.yellow} strokeWidth="5" opacity=".96" /><circle cx="140" cy="75" r="42" fill={C.yellow} stroke={C.ink} strokeWidth="5" /><Heart x={140} y={82} s={1.5} /><rect x="210" y="44" width="420" height="20" rx="10" fill="#cdd5ea" /><rect x="210" y="84" width="300" height="16" rx="8" fill="#7b88ad" /><circle cx="950" cy="75" r="14" fill="#c0392b" /></g>); };
+const Rec = ({f}) => { const on = Math.floor(f / 30) % 2 === 0, sec = 2472 + Math.floor(f / 60), p = (n) => String(n).padStart(2, '0'), tm = p(Math.floor(sec / 3600)) + ':' + p(Math.floor(sec % 3600 / 60)) + ':' + p(sec % 60);
+  return (<g><circle cx="86" cy="104" r="14" fill="#d33" stroke={C.ink} strokeWidth="3" opacity={on ? 1 : .25} /><text x="112" y="117" fontSize="36" fontFamily="Consolas, monospace" fill={C.white} stroke={C.ink} strokeWidth="1.5" paintOrder="stroke">{'REC ' + tm}</text></g>); };
+const Lower = ({f}) => { if (f < 40 || f > 330) return null; const q = f < 70 ? ease((f - 40) / 30) : f > 300 ? 1 - ease((f - 300) / 30) : 1;
+  return (<g transform={'translate(' + (-720 + q * 760) + ' 1650)'}>
+    <rect x="0" y="0" width="560" height="70" rx="10" fill={C.yellow} stroke={C.ink} strokeWidth="6" /><text x="24" y="52" fontSize="42" fontFamily="Impact, 'Arial Black', sans-serif" fill={C.ink}>HOST: RUSSEL BHAI</text>
+    <rect x="0" y="82" width="560" height="70" rx="10" fill={C.navy} stroke={C.ink} strokeWidth="6" /><text x="24" y="134" fontSize="42" fontFamily="Impact, 'Arial Black', sans-serif" fill={C.yellow}>GUEST: THE VICTIM</text></g>); };
 const Overlays = ({f}) => {
   const out = [];
   SC.forEach((s, i) => { if (i === 0 || s.tr !== 'swipe') return; const q = (f - (s.s - 6)) / 16; if (q < 0 || q > 1) return; const ty = -2000 + 5920 * q;
@@ -657,7 +717,7 @@ const Overlays = ({f}) => {
   const fe = D.total - f;
   if (fe < 70) { const r = fe > 12 ? lerp(0, 1500, (fe - 12) / 58) : 0; out.push(<circle key="iris" cx="540" cy="1000" r={r + 1500} fill="none" stroke="#05070d" strokeWidth="3000" />); }
   if (f < 24) out.push(<rect key="fi" width={W} height={H} fill="#05070d" opacity={1 - f / 24} />);
-  return <g>{out}<Notif f={f} /></g>;
+  return <g><Rec f={f} /><Lower f={f} />{out}<Notif f={f} /></g>;
 };
 
 export const Main = () => {
@@ -667,13 +727,15 @@ export const Main = () => {
   const sc = SC[i]; let si = 0;
   for (let j = 0; j < sc.shots.length - 1; j++) { if (f >= sc.shots[j]) si = j; }
   const s0 = sc.shots[si], sl = sc.shots[si + 1] - s0, sf = f - s0;
-  const ctx = {f, i, si, sf, sl, sp: clamp(sf / Math.max(1, sl - 1)), amp: ampAt(f), rem: (sl - sf) / 60};
+  const ps = clamp((f - sc.s) / Math.max(1, sc.e - sc.s - 1));
+  const rr = rusR(i, f, ps);
+  const ctx = {f, i, si, sf, sl, sp: clamp(sf / Math.max(1, sl - 1)), amp: ampAt(f), rem: (sl - sf) / 60, ps, rr};
   const [node, present] = SCENES[i](ctx);
   const g = Math.floor(f / 2);
   return (
     <AbsoluteFill style={{background: '#05070d'}}>
-      <div style={{position: 'absolute', inset: 0, filter: present ? 'saturate(.55) brightness(.96)' : 'none'}}>
-        <svg width={W} height={H} viewBox={'0 0 ' + W + ' ' + H}><Defs />{node}<Overlays f={f} /></svg>
+      <div style={{position: 'absolute', inset: 0}}>
+        <svg width={W} height={H} viewBox={'0 0 ' + W + ' ' + H}><Defs />{node}{!present && <RPip f={f} rr={rr} />}<Overlays f={f} /></svg>
       </div>
       <div style={{position: 'absolute', inset: 0, backgroundImage: 'url(' + staticFile('grain.png') + ')', backgroundSize: '512px 512px', backgroundPosition: Math.floor(rnd(g) * 512) + 'px ' + Math.floor(rnd(g + 99) * 512) + 'px', opacity: .2, mixBlendMode: 'overlay'}} />
     </AbsoluteFill>);
@@ -1193,7 +1255,7 @@ def main():
     ap.add_argument("--concurrency", type=int, default=0, help="parallel browser tabs (default: 60%% of cores)")
     a = ap.parse_args()
 
-    print("=" * 72 + "\n  Remotion 2D cartoon  |  1080x1920  |  60 fps  |  audio-driven\n" + "=" * 72)
+    print("=" * 72 + "\n  Remotion 2D podcast cartoon  |  1080x1920  |  60 fps  |  audio-driven\n" + "=" * 72)
     stage(1, "Preflight + project files")
     node, npm = find_exe("node"), find_exe("npm")
     if not node or not npm:
